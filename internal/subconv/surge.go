@@ -187,6 +187,11 @@ func surgeProxy(p *Proxy) string {
 		}
 		return strings.Join(parts, ", ")
 	case "hysteria2":
+		// Surge has no realm field. Emitting the placeholder address would
+		// publish a node that cannot connect.
+		if p.viaRealm() {
+			return ""
+		}
 		port := p.Port
 		// 品牌定制：端口跳跃（hop_ports→链接 mport）在 Surge/Egern 无等价参数，基础
 		// 端口可能正被运营商对 UDP QoS（2026-10-30 CN→BWH 443 被掐，SFA/Clash 靠

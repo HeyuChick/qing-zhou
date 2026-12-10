@@ -4,6 +4,8 @@
 *.exe~
 *~
 *.db
+secret.key
+/.env
 *.db-shm
 *.db-wal
 /dist/

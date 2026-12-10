@@ -13,6 +13,8 @@ cmd/probe/dist
 
 # 本地数据与构建产物
 *.db
+secret.key
+.env
 *.db-wal
 *.db-shm
 out/

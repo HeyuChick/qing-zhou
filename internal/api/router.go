@@ -19,6 +19,7 @@ import (
 	"qingzhou/internal/sbctl"
 	"qingzhou/internal/store"
 	"qingzhou/internal/telegram"
+	"qingzhou/internal/themes"
 	"qingzhou/internal/updater"
 )
 
@@ -48,15 +49,21 @@ type API struct {
 	// to seize the account permanently — the change kicks every other session,
 	// including the real owner's. Unthrottled it was an online brute force with
 	// no cost and no trace. See handleChangePassword.
-	pwRL       *rateLimiter
+	pwRL *rateLimiter
+	// Rebind mail is limited per user and per target address, on its own bucket
+	// so it does not share the password-change p<id> key.
+	rebindRL   *rateLimiter
 	redeemRL   *rateLimiter
 	redeemIPRL *rateLimiter
 
 	sbctl *sbctl.Controller // native sing-box orchestrator; nil if not enabled
 	// complianceRun overrides how 合规检测 lists sockets on a machine (tests).
-	complianceRun func(ctx context.Context, serverID int64, cmd string) (string, error)
-	updater       *updater.Manager // GitHub-release self-updater
-	remoteBackup  *backup.Manager
+	complianceRun   func(ctx context.Context, serverID int64, cmd string) (string, error)
+	updater         *updater.Manager // GitHub-release self-updater
+	remoteBackup    *backup.Manager
+	themes          *themes.Manager
+	themeState      *themes.StateStore
+	themeHTTPClient *http.Client // optional test override for catalog/ZIP HTTP requests
 
 	linkMu    sync.Mutex
 	linkCache map[int64]linkCacheEntry
@@ -74,6 +81,8 @@ type API struct {
 	tgRL *rateLimiter
 	// Per-IP rate limiter for built-in Remote MCP (/mcp).
 	mcpRL *rateLimiter
+	// Tests observe outbound mail without SMTP. Production leaves this nil.
+	outboundMail func(to, subject, html string)
 	// Tests replace Telegram I/O; production leaves these nil.
 	tgSendFn   func(chatID int64, html string) error
 	tgClientFn func(token string) *telegram.Client
@@ -97,6 +106,20 @@ type API struct {
 
 // SetSSHKeyDir points the panel at the directory holding SSH private key files.
 func (a *API) SetSSHKeyDir(dir string) { a.sshKeyDir = dir }
+
+// SetThemesDir attaches the on-disk frontend theme bundle manager.
+func (a *API) SetThemesDir(dir, catalogURL string) {
+	a.themes = themes.NewManager(dir, catalogURL, func() string {
+		if v := os.Getenv("QZ_UPDATE_GITHUB_TOKEN"); v != "" {
+			return v
+		}
+		v, _ := a.st.GetSetting("update_github_token")
+		return v
+	})
+	if a.themeState == nil {
+		a.themeState = themes.NewStateStore(a.st)
+	}
+}
 
 // SetSbController attaches the native sing-box controller so admin changes to
 // inbounds/TLS/users can trigger a config rebuild. Safe to leave unset.
@@ -168,6 +191,7 @@ func New(st *store.Store, secret []byte, mail *mailer.Mailer) *API {
 		redeemRL:       newRateLimiter(10, time.Minute),
 		redeemIPRL:     newRateLimiter(100, 10*time.Minute),
 		pwRL:           newRateLimiter(5, 10*time.Minute), // 5 修改密码 attempts / user / 10min
+		rebindRL:       newRateLimiter(3, 10*time.Minute), // 3 rebind mails / address or user / 10min
 		// Each address swap revokes the previous one, so a loop of them — a stuck
 		// retry, a double-click, a misbehaving script — leaves the user with a
 		// subscription that never stays valid long enough to import. Generous
@@ -176,6 +200,7 @@ func New(st *store.Store, secret []byte, mail *mailer.Mailer) *API {
 		tgRL:              newRateLimiter(20, time.Minute),   // 20 bot commands / telegram user / min
 		mcpRL:             newRateLimiter(120, time.Minute),  // 120 MCP calls / IP / min
 		remoteBackup:      backup.New(st),
+		themeState:        themes.NewStateStore(st),
 		linkCache:         make(map[int64]linkCacheEntry),
 		restartCh:         make(chan restartEvent, restartEventQueue),
 		opsCh:             make(chan string, opsMessageQueue),
@@ -237,7 +262,7 @@ func (a *API) Router() http.Handler {
 	// /sub/ handles its own gzip negotiation so text/yaml (Clash), application/json
 	// (sing-box), text/plain (base64/Surge), and q=0 are all handled consistently.
 	r.Use(compressExceptSub(5))
-	r.Use(middleware.Timeout(RequestTimeout))
+	r.Use(requestTimeoutMiddleware(RequestTimeout, themeUploadTimeout))
 	// Cap request bodies so an authenticated client can't drive the process into
 	// memory pressure with a multi-GB POST. 8 MiB comfortably covers the largest
 	// legitimate payload (pasted airport lists / sing-box config templates).
@@ -247,6 +272,8 @@ func (a *API) Router() http.Handler {
 	r.Get("/api/health", a.handleHealth)
 	r.Get("/api/config", a.handleConfig)
 	r.Get("/api/auth/verify", a.handleVerify)
+	r.Get("/confirm-email", a.handleEmailChangeForm)
+	r.Post("/confirm-email", a.handleVerify)
 	r.Get(oauthCallbackPath, a.handleOAuthCallback)
 	r.Get("/sub/{token}", a.handleSub)
 
@@ -553,6 +580,18 @@ func (a *API) Router() http.Handler {
 		ar.Get("/api/admin/manual-notifications", a.handleAdminListManualNotifications)
 		ar.Post("/api/admin/manual-notifications", a.handleAdminCreateManualNotification)
 		ar.Get("/api/admin/manual-notifications/{id}", a.handleAdminManualNotificationDetail)
+
+		// Pluggable frontend theme packages (install, trial, activate, rollback, delete)
+		ar.Get("/api/admin/themes", a.handleAdminThemesList)
+		ar.Get("/api/admin/themes/catalog", a.handleAdminThemesCatalog)
+		ar.Post("/api/admin/themes/upload", a.handleAdminThemeUpload)
+		ar.Post("/api/admin/themes/install", a.handleAdminThemeInstall)
+		ar.Get("/api/admin/themes/install-status", a.handleAdminThemeInstallStatus)
+		ar.Post("/api/admin/themes/trial", a.handleAdminThemeStartTrial)
+		ar.Delete("/api/admin/themes/trial", a.handleAdminThemeStopTrial)
+		ar.Post("/api/admin/themes/activate", a.handleAdminThemeActivate)
+		ar.Post("/api/admin/themes/rollback", a.handleAdminThemeRollback)
+		ar.Delete("/api/admin/themes/{id}/{version}", a.handleAdminThemeDelete)
 	})
 
 	// sing-box one-click install script. Registered explicitly above the SPA
@@ -567,12 +606,19 @@ func (a *API) Router() http.Handler {
 	// See handleResetPage.
 	r.Get("/reset", a.handleResetPage)
 
+	// Go-embedded emergency theme recovery page (real HTTP path, independent of SPA).
+	r.Get(themes.RecoveryPath, a.handleThemeRecoveryPage)
+	r.Group(func(pub chi.Router) {
+		pub.Use(a.limit(a.authRL))
+		pub.Post(themes.RecoveryPath+"/action", a.handleThemeRecoveryAction)
+	})
+
 	// Built-in Remote MCP (Streamable HTTP) endpoint for AI ops clients.
 	// Registered explicitly above the SPA catch-all.
 	r.Handle("/mcp", a.mcpHTTPHandler())
 
-	// Embedded SPA (must be last; specific routes above take precedence).
-	r.Handle("/*", frontend.Handler())
+	// Embedded SPA + pluggable versioned theme bundles (must be last).
+	r.Handle("/*", themes.NewHTTPHandler(frontend.Handler(), a.themes, a.themeState, a.secret, a.themeTrialAllowed))
 
 	return r
 }

@@ -29,11 +29,12 @@
 - **📐 逐用户中转计量（可选，默认关闭）** —— 中转链路上入口和落地各自实测每个用户的上下行，套餐只在业务入口扣一次；覆盖 VLESS / VMess / Trojan / TUIC / Hysteria / Hysteria2 / AnyTLS / SS2022（mixed 仅作入口）。启用前有预检，按「落地先接受、入口再切换」顺序下发，并核验节点**实际运行**的核心能力（详见[中转计量说明](docs/TRAFFIC_METERING.md)）。
 - **🔑 OAuth2 / OIDC 登录** —— 可接入外部认证中心（授权码 + PKCE），已有账号在账户设置里用当前密码确认绑定，不按邮箱自动合并（详见[接入说明](docs/oauth2.md)）。
 - **✉️ 业务邮件与运营工具** —— 到期 / 流量提醒、用户退订、业务邮件总开关（**默认关闭**，详见[业务邮件](docs/business-email.md)）；一次性**积分兑换码**（原子到账、防爆破，详见[积分兑换](docs/point-redemption.md)）；可选的**部署检查清单**引导首次配置（详见[部署清单](docs/admin-onboarding.md)）。
-- **🔢 节点 sing-box 版本可见可升** —— 「服务器管理」页长期显示每台机器实际在跑的 sing-box 版本（数据来自面板本来就在做的能力探测，不额外连机器），低于面板要求的最低版本会标红 —— 那种情况下节点的 `sing-box check` 会失败、面板**停止向它下发任何配置**而表面看不出来；装成官方版（不含 `v2ray_api`）导致**流量统计不到**也会当场点破。可**逐台一键重装**为面板发布的版本（安装脚本经 SSH 推过去执行，节点无需能访问面板）。当前节点核心基于官方 sing-box **v1.14.4**（已包含 Vision 帧头与 WS/HTTPUpgrade 读缓冲修复），另含轻舟 Trojan 分段首包维护补丁，完整标识 `1.14.4+qz-trojan.b85be9da`。已安装的历史审定 1.14.2 标记仍然有效；面板升级不会自动替换节点核心。
+- **🔢 节点 sing-box 版本可见可升** —— 「服务器管理」页长期显示每台机器实际在跑的 sing-box 版本（数据来自面板本来就在做的能力探测，不额外连机器），低于面板要求的最低版本会标红 —— 那种情况下节点的 `sing-box check` 会失败、面板**停止向它下发任何配置**而表面看不出来；装成官方版（不含 `v2ray_api`）导致**流量统计不到**也会当场点破。可**逐台一键重装**为面板发布的版本（安装脚本经 SSH 推过去执行，节点无需能访问面板）。当前节点核心基于官方 sing-box **v1.14.5**（已包含 Vision 帧头与 WS/HTTPUpgrade 读缓冲修复），另含轻舟 Trojan 分段首包维护补丁，完整标识 `1.14.5+qz-trojan.b85be9da`。已安装的历史审定 1.14.2 与 `1.14.4+qz-trojan.b85be9da` 标记仍然有效；面板升级不会自动替换节点核心。
 - **📊 服务器监控** —— 内置探针，多机 CPU / 内存 / 磁盘 / 负载 / 流量实时采集，可用性热力图 + 每机趋势卡片；可按时间段回看单机**流量状态**（网卡进出、TCP 连接数、探针中断），首页可选显示**机器健康色带**（仅管理员可见）。
 - **🔒 安全内建** —— 敏感配置（SMTP 密码 / Reality 私钥等）库内 **AES-256-GCM 加密**；登录 / 注册 / 找回按 IP 限流；JWT 绑 `jti` 支持会话吊销；生成的节点配置**默认阻断私网出口**（内网段 / `127.0.0.1` / 云元数据 `169.254.169.254`），用 IP 或域名访问都拦得住（先解析再判断，否则一个指向内网的 A 记录就能绕过），用户拿不到落地机的内网身份。
 - **⏮️ 版本可回退** —— 「在线更新」页可**一键回滚到上一个版本**（使用本机保留的旧二进制，**不联网、不重新下载**），或指定安装历史版本。替换前自动创建带版本、revision 和校验信息的一致性数据库快照，失败则中止，最多保留 5 份。**二进制回滚不等于数据库降级**：页面提供对应快照下载和[恢复指引](docs/disaster-recovery.md)；新版本完全无法启动时，需由服务器管理员停服恢复配套数据库与二进制。
-- **💾 在线备份** —— 面板一键导出整库一致性快照（`VACUUM INTO`，单文件、无 `-wal` 附件），也可在「系统设置 → 数据备份」配置定时上传到 S3 兼容存储（如 Cloudflare R2，详见[灾备说明](docs/disaster-recovery.md)）。WAL 模式下直接拷贝 `.db` 拿到的是残缺副本，这里由 SQLite 自己在读事务上生成，导出期间面板照常读写。
+- **🎨 可选前端主题** —— 默认仍是编进二进制的 Vue。管理员可在「系统设置 → 外观主题」安装另一套前端（HTTPS 目录或离线 ZIP）、只在当前浏览器试用，再设为全站默认或回滚。主题包在浏览器里以管理员权限调用接口，只应安装信任来源。白屏时打开 `/_qz/recovery`，或在服务器上设 `QZ_THEME=builtin` / 执行 `qingzhou theme reset`。详见下文「外观主题」。
+- **💾 在线备份** —— 面板一键导出整库一致性快照（`VACUUM INTO`，单文件、无 `-wal` 附件），也可在「系统设置 → 数据备份」配置定时上传到 S3 兼容存储（如 Cloudflare R2，详见[灾备说明](docs/disaster-recovery.md)）。WAL 模式下直接拷贝 `.db` 拿到的是残缺副本，这里由 SQLite 自己在读事务上生成，导出期间面板照常读写。整库快照不含主题包：灾备清单要带上数据库旁边的 `themes/`（或 `QZ_THEMES_DIR`），否则只恢复数据库时，`theme_active_state` 可能指向已经不在磁盘上的版本。
 - **🚀 为小机器而生** —— WAL 模式 SQLite、纯 Go 无 CGO、内存占用低，1H1G 可同时跑面板 + 落地。
 - **🤖 AI 一键部署与内置 Remote MCP 智能运维** —— 面板原生内置符合官方 Go MCP SDK 的 **Streamable HTTP `/mcp`** 端点（复用分级 `api_tokens` 鉴权、敏感字段严格脱敏、破坏性操作两段确认、全量审计日志），配合仓库自带的 **[AI 运维 Skill](skills/qingzhou/SKILL.md)**，新手可直接让 AI 完成从安装部署、签发 MCP 密钥到建节点、配套餐、查故障的全链路运维。
 
@@ -95,6 +96,7 @@
 - **机器用量报表**：按机器（含面板本机）看近 7/14/30 天各用户上下行、排名与趋势；可选逐用户中转计量
 - **服务器监控**：多机资源 / 流量 / 负载 / 可用性热力图；阈值告警按「事件」聚合，不刷重复条目
 - **在线更新**：升级 / 回滚上一版 / 指定任意历史版本；一键导出整库快照备份
+- **外观主题**：默认内嵌 Vue；可安装主题包、当前浏览器试用、设为全站默认、回滚。未签名来源要再次确认
 - 注册码、积分兑换码、公告、帮助文档（Markdown 实时预览）、业务邮件、OAuth2 / OIDC、部署检查清单、系统设置
 
 </td></tr>
@@ -135,7 +137,7 @@
 - **Go 1.25+**（仅编译时需要；用 release 二进制或 Docker 则不需要）
 - 一台 **Linux amd64 / arm64** 服务器（落地节点用）；面板本身跨平台，但**在线更新与一键安装脚本仅支持 Linux**
 - 可选：域名 + HTTPS 证书（生产强烈建议）、SMTP（邮箱验证 / 找回密码用）
-- **节点 sing-box 请用面板发布的核心**（当前基于 v1.14.4，标识 `1.14.4+qz-trojan.b85be9da`，见下文「最小可用部署」），面板升级**不会**自动替换节点核心
+- **节点 sing-box 请用面板发布的核心**（当前基于 v1.14.5，标识 `1.14.5+qz-trojan.b85be9da`，见下文「最小可用部署」），面板升级**不会**自动替换节点核心
 - **客户端 sing-box ≥ 1.12**（仅当用户使用 sing-box 格式订阅时）。下发的 sing-box 模板用 1.12 引入的
   DNS 服务器写法（`{"type":"https","server":"1.1.1.1"}`），因为 **1.14 已移除旧的 `address` 写法**——
   继续用旧写法的订阅在 1.14 上不是告警而是直接加载失败。两种写法无法同时满足 1.11 和 1.14，因此底线定在 1.12。
@@ -183,12 +185,29 @@ bash /opt/qingzhou/install.sh uninstall
 
 ```bash
 git clone https://github.com/mllt992/qing-zhou.git && cd qing-zhou
-# 改 docker-compose.yml 里的 QZ_PUBLIC_BASE 与 QZ_SECRET_KEY(openssl rand -hex 32)
+# 新装：生成一次并保管 .env。已有 .env 时跳过此命令。
+(umask 077; set -C; key=$(openssl rand -hex 32) && printf 'QZ_SECRET_KEY=%s\n' "$key" > .env)
+# 在 docker-compose.yml 中设置 QZ_PUBLIC_BASE
 docker compose up -d
 docker compose logs -f qingzhou     # 首启打印随机管理员密码（未设 QZ_ADMIN_PASS 时）
 ```
 
-或直接用镜像：`docker run -d -p 8081:8081 -e QZ_SECRET_KEY=$(openssl rand -hex 32) -v qingzhou-data:/data ghcr.io/mllt992/qing-zhou:latest`。镜像只含面板和探针，不含 sing-box。发布流程会同时更新版本标签与 `latest`，生产建议固定明确的版本标签（如 `ghcr.io/mllt992/qing-zhou:v0.2.88`）。**Docker 用「拉新镜像 + 重建容器」升级**，详见 [Wiki · Docker 部署](https://github.com/mllt992/qing-zhou/wiki/Docker-部署)。
+已有部署的升级步骤见下方「升级说明」。新装若把 `QZ_SECRET_KEY` 留空，首次启动会在数据卷生成 `secret.key`。
+
+或直接用镜像：`docker run -d -p 8081:8081 --env-file .env -v qingzhou-data:/data ghcr.io/mllt992/qing-zhou:latest`。不传 `QZ_SECRET_KEY` 时，密钥会写进该数据卷的 `secret.key`。镜像只含面板和探针，不含 sing-box。发布流程会同时更新版本标签与 `latest`，生产建议固定明确的版本标签（例如 `ghcr.io/mllt992/qing-zhou:v0.3.3`）。**Docker 用「拉新镜像 + 重建容器」升级**，不要用面板内「在线更新」。镜像不编入升级包公钥，源码里的主题目录公钥仍然有效。详见 [Wiki · Docker 部署](https://github.com/mllt992/qing-zhou/wiki/Docker-部署)。
+
+### 升级说明
+
+升级前请先做一份**一致性数据库备份**，并备份数据目录里的 `secret.key`（如果已经生成）。新版本带数据库迁移，旧二进制不能直接打开新库。
+
+- **一直用 Compose 里的公开示例密钥、没有自己设过 `QZ_SECRET_KEY`**：不用改配置。拉新镜像后重启即可。程序发现示例密钥 `please-change-me-openssl-rand-hex-32`，或库里的密文仍是用它加密的，会在数据卷生成 `secret.key`（容器内 `/data/secret.key`，权限 0600），并在一个事务里用新密钥重新加密敏感字段；失败则整段回滚，不会留下半套新密文。日志里会有一条中文警告。请把 `secret.key` 和数据库一起备份。
+- **在旧版 `docker-compose.yml` 里手写过自己的 `QZ_SECRET_KEY`**：这个值必须原样保留。可以继续写在 compose 的环境变量里，或原样抄到同目录 `.env` 的 `QZ_SECRET_KEY=`。环境变量里的独立密钥优先于自动生成的 `secret.key`。换成另一个值会解不开已有数据。
+- **留空不会阻止启动**。当前 compose 写的是 `QZ_SECRET_KEY: "${QZ_SECRET_KEY:-}"`。没有 `.env`、也没有旧密钥时，首次启动自动生成 `secret.key` 并只记录一次日志。
+- **从未设置过 `QZ_SECRET_KEY`（旧版用库内 `jwt_secret` 加密）**：不用做任何事。环境变量和 `secret.key` 都没有、且库里已有密文能用 `jwt_secret` 解开时，程序会生成 `secret.key`（权限 0600），在一个事务里用新密钥重新加密敏感字段并重算中转计量认证摘要，然后记下密钥指纹。失败则整段回滚，不会留下半套新密文。日志里会有一条中文提示。请把 `secret.key` 和数据库一起备份。
+- **启动报「加密密钥与当前数据库不匹配」**：当前密钥解不开这套库（或与库里记下的密钥指纹不一致）。请从升级前的 `docker-compose.yml` 把原来的 `QZ_SECRET_KEY` 原样恢复后再启动。指纹不是密钥本身，不能拿它反推密钥。不要把密钥写进日志或工单。
+- **外观主题不用为升级做任何事**。不安装主题时，所有人仍看到内嵌 Vue，配置和数据库都不用改。主题开关写在已有 `settings` 表的 `theme_active_state`，不单独建表，也只有真正切换主题时才写入。主题文件在第一次安装时才出现在数据库旁边的 `themes/`（Docker 为数据卷里的 `/data/themes`，沿用现有 `/data` 卷，不用新挂载）。这个目录不在 SQLite 快照里，升级或迁机时要和数据库一起拷贝，或写进[灾备清单](docs/disaster-recovery.md)。官方「在线更新」仍下载 `qingzhou-linux-amd64` / `qingzhou-linux-arm64` 及同名 `.sig`；`install.sh` 只核对 `SHA256SUMS.txt`，不读 `.sig`。
+
+找回密码仍发给账号当前邮箱。升级时会把已有邮箱视为当时的找回地址并标为已验证，因此旧账号可以继续自助重置。之后新注册的账号：要求邮箱验证时，要点开验证邮件才能重置；关闭验证或用邀请码注册时，填写的邮箱在创建时就是找回地址。
 
 通过当前发布工作流新构建的 GHCR 镜像会携带构建来源证明（provenance）与 SBOM，并标记
 对应的源码 revision。可用 Buildx 查看镜像清单和证明；把示例版本换成实际安装的 tag：
@@ -224,6 +243,8 @@ Windows PowerShell 可直接用 `./start.ps1`（已设好上述环境变量）�
 - 用户名默认 `mllt992`（可用 `QZ_ADMIN_USER` 指定）
 - 未设 `QZ_ADMIN_PASS` 时，会**随机生成密码并打印到启动日志**（请到终端查看并首登后立即改密）
 
+自助换绑需通过当前密码或已绑定认证中心重新认证，再点击新邮箱收到的验证链接。确认前仍由原已验证邮箱找回密码。升级后，以前签发的验证和找回链接需要重新申请。
+
 ### 三、编译生产二进制（单文件，内嵌前端）
 
 ```bash
@@ -234,7 +255,7 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
 
 不设 `QZ_WEB_DIR` 时使用内嵌前端资源，**单文件即可部署**。注意 `frontend/dist` 是在 `go build` 时被内嵌的——改了前端只重编 Go 是没用的，要先 `vite build`。
 
-自己编译出来的二进制不校验发布签名（见下），无需任何额外配置。
+自己编译出来的二进制不校验升级包签名（见下「发布签名」），无需配置私钥。主题目录公钥已经写在源码里，能核对官方 `themes/catalog.json.sig`。
 
 ### 四、最小可用部署（单机把面板 + 落地一起跑，手动版）
 
@@ -303,12 +324,15 @@ systemctl daemon-reload && systemctl enable --now qingzhou
 | `QZ_PUBLIC_BASE` | 设置页/请求推断 | 面板对外地址（订阅链接、探针安装、邮件链接、sing-box 安装命令），如 `https://node.example.com`。也可在「系统设置 → 面板访问地址」填；本变量优先，且设了之后设置页对应字段变只读 |
 | `QZ_TRUSTED_PROXIES` | 空（仅信回环） | 受信任反代的 IP / CIDR，逗号分隔。**反代不在本机时必须设**，否则转发头被忽略，限流与链接生成会拿到反代的 IP |
 | `QZ_PROBE_DIR` | `cmd/probe/dist` | 探针二进制目录，面板据此提供下载与「一键安装」。二进制部署须设为绝对目录（放入 `probe-linux-amd64/arm64`），否则探针安装 404。`install.sh`、面板「在线更新」、以及新版本启动时都会把该目录对齐到当前 release，避免只升面板、一键安装仍下发旧探针 |
-| `QZ_WEB_DIR` | 空 | 设为 `frontend/dist` 从磁盘读前端；生产留空用内嵌资源 |
+| `QZ_WEB_DIR` | 空 | 设为 `frontend/dist` 从磁盘读前端；生产留空用内嵌资源。`QZ_THEME` 为 `builtin` / `vue` / `builtin-vue` 时本变量被忽略 |
+| `QZ_THEMES_DIR` | 数据库同级 `themes/` | 已安装主题包目录。启动时不创建，第一次安装主题时才建。Docker 默认是数据卷里的 `/data/themes`。整库快照不含此目录，灾备清单要列入，见[灾备说明](docs/disaster-recovery.md) |
+| `QZ_THEME_CATALOG_URL` | 官方目录（见下） | 改用其他 HTTPS 主题目录。自定义目录**不会**被当成已签名的官方目录，试用和设为全站默认都要再次确认 |
+| `QZ_THEME` | 空 | `builtin`、`vue` 或 `builtin-vue`（忽略大小写）时强制使用内嵌 Vue，忽略已安装主题、浏览器试用和 `QZ_WEB_DIR`。主题白屏且管理员没有本地密码时用它恢复 |
 | `QZ_ADMIN_USER` | `mllt992` | 初始管理员用户名（仅首次 seed 生效）。**一键脚本安装时会问，默认写入 `admin`** |
 | `QZ_ADMIN_PASS` | 随机生成 | 初始管理员密码；留空则随机生成并打印到日志 |
-| `QZ_SECRET_KEY` | 回退 jwt_secret | **加密库内敏感配置的主密钥**，建议 `openssl rand -hex 32`，置环境变量不入库。**一旦使用勿再更换**，否则已加密内容无法解密 |
+| `QZ_SECRET_KEY` | 数据目录 `secret.key`（没有则自动生成） | **加密库内敏感配置的主密钥**。留空时读数据库同目录的 `secret.key`，没有就生成 32 字节并写入（0600）。显式设置的环境变量优先于该文件。**一旦使用勿再更换**，否则已加密内容无法解密；启动时会对照库内密钥指纹，不匹配则拒绝启动 |
 | `QZ_UPDATE_REPO` | `mllt992/qing-zhou` | 「在线更新」检查的 GitHub 仓库；fork 后想发自己的版本就改成你的仓库 |
-| `QZ_UPDATE_GITHUB_TOKEN` | 空 | 仅用于提升 GitHub API 匿名速率上限（60/时），公开仓库无需任何权限 |
+| `QZ_UPDATE_GITHUB_TOKEN` | 空 | 仅用于提升 GitHub API 匿名速率上限（60/时），公开仓库无需任何权限。主题目录请求也只用它访问 `github.com` / `api.github.com`，不会发给 `raw.githubusercontent.com` 或主题包下载地址 |
 | `QZ_SINGBOX_BIN` | 自动探测 | sing-box 可执行路径。顺序：本变量 → 常见安装路径 → `PATH` |
 | `QZ_SINGBOX_CONFIG` | `/etc/sing-box/config.json` | 面板下发的配置路径 |
 | `QZ_SINGBOX_UNIT` | `sing-box` | sing-box 的 systemd 服务名 |
@@ -318,10 +342,49 @@ systemctl daemon-reload && systemctl enable --now qingzhou
 | `QZ_SINGBOX_RECONCILE_INTERVAL` | `60m` | 绕过摘要缓存，核对远端配置文件与 sing-box 运行状态的周期；可在设置页在线修改，本变量优先 |
 | `QZ_SSH_KEY_DIR` | 数据库同级 `ssh-keys/` | 远程服务器 SSH 私钥文件目录 |
 | `QZ_TELEGRAM_BOT_TOKEN` / `QZ_TELEGRAM_BOT_USERNAME` | — | Telegram 通知机器人（也可在设置页填；本变量优先） |
-| `QZ_BACKUP_MANIFEST` | 空 | 设为灾备清单的绝对路径后，远端备份改为上传完整灾备包，见[灾备说明](docs/disaster-recovery.md) |
+| `QZ_BACKUP_MANIFEST` | 空 | 设为灾备清单的绝对路径后，远端备份改为上传完整灾备包。清单应包含 `themes/` 或 `QZ_THEMES_DIR`，见[灾备说明](docs/disaster-recovery.md) |
 | `QZ_SMTP_HOST` / `PORT` / `USER` / `PASS` / `FROM` / `FROM_NAME` / `SECURITY` | — | SMTP 配置（也可在面板「设置」页填，密码加密存储） |
 
 > 完整示例见 [`deploy/qingzhou.env.example`](deploy/qingzhou.env.example)。
+
+### 外观主题
+
+默认前端是内嵌 Vue，不安装主题时和以前一样。「系统设置 → 外观主题」可以再装一套。**主题包是第三方前端代码，会在管理员的浏览器里以完整管理权限运行：它可以读取登录状态并调用全部管理接口。请只从你信任的来源安装。** 两种安装方式：
+
+- **离线 ZIP**（上限 32 MiB）：上传后落在 `QZ_THEMES_DIR`。
+- **在线目录**：默认地址是 [`themes/catalog.json`](https://raw.githubusercontent.com/mllt992/qing-zhou/main/themes/catalog.json)。条目必须带 HTTPS `downloadUrl` 和 SHA-256，否则面板拒绝在线安装并提示改用 ZIP。仓库里现在的 `official-react` 1.0.0 这两项是空的，所以这条还不能在线安装。拉目录失败，或官方地址上的签名对不上时，面板丢掉这次响应，改用编进程序的内置目录（同样没有下载地址）。
+
+离线上传，以及未签名或自定义目录（`QZ_THEME_CATALOG_URL`）里的主题，在「试用」和「设为全站默认」之前必须再次确认。服务端拒绝没有 `confirm: true` 的请求。已通过官方目录签名的条目可以不带这个字段。
+
+旁边的 [`themes/catalog.json.sig`](https://github.com/mllt992/qing-zhou/blob/main/themes/catalog.json.sig) 是分离签名（对 `catalog.json` 原始字节的 ed25519）。只有「请求的就是内置官方地址」并且「签名通过」时，目录条目才算已验证。自定义地址即使签名能通过，也不会被当成官方目录。公钥是公开的，`themes.CatalogPublicKey` 的默认值就是它（`6aZJh1fIBSQKxBiCOFIyTRn/9yVvWOuKXZ88o6KLzWs=`，与 v0.3.0 起的发行公钥相同）。`go build -ldflags "-X qingzhou/internal/themes.CatalogPublicKey=..."` 可以覆盖。`RELEASE_PUBLIC_KEY` 只覆盖升级包公钥 `updater.ReleasePublicKey`，不再覆盖目录公钥。fork 要接管主题目录时，另设 Actions secret `THEME_CATALOG_PUBLIC_KEY`，并用同一把私钥重签 `themes/catalog.json`；发行构建会用这把公钥核对已提交的 `.sig`，对不上就失败。不设 `THEME_CATALOG_PUBLIC_KEY` 时，目录公钥保持源码里的官方值。不要轮换官方密钥，已经装好的面板信任它。升级包公钥在源码里默认为空，不会因为目录公钥有默认值就变成强制验升级包。
+
+目录签名由 CI 用现有的 `RELEASE_SIGNING_KEY` 完成：推到 `main` 且改了 `themes/catalog.json` 时，[`.github/workflows/sign-catalog.yml`](.github/workflows/sign-catalog.yml) 签名、核对，并在 `.sig` 有变化时提交回 `main`。贡献者没有私钥，PR 里不要提交新的 `.sig`。细节见 [主题开发指南](docs/theme-development.md)。
+
+手工签名（可选；私钥不要入库、不要进日志）：
+
+```bash
+QZ_SIGNING_KEY=<私钥> go run ./tools/sign themes/catalog.json
+# 或
+QZ_SIGNING_KEY=<私钥> bash scripts/sign-catalog.sh
+```
+
+拉取主题目录和主题包时遵守 `HTTPS_PROXY`、`HTTP_PROXY` 和 `NO_PROXY`。直连仍拒绝内网地址；配置了代理时，连的是你自己的代理（可以在本机或局域网），以便在需要代理的网络访问 GitHub。订阅源抓取不走这套代理，避免把地址检查交到代理上。
+
+主题会换成自己的整页。若页面白屏：
+
+- 有本地密码：打开 `/_qz/recovery`，验证管理员后退出试用、回滚或恢复内置 Vue。这个页面不依赖当前主题。「恢复内置」会清掉回滚目标。在「系统设置」里主动切回内置 Vue 仍保留上一版本，之后还可以回滚。
+- 只有 OIDC、没有本地密码：这个页面验不过，提交后的提示和密码错误一样，不会单独说明账号是 OIDC。页面上写了改用服务器上的办法。在 `qingzhou.env` 里设 `QZ_THEME=builtin`（`vue`、`builtin-vue` 同等）后重启，或执行下面的命令。两条都不需要管理员密码：
+
+```bash
+qingzhou theme status
+qingzhou theme reset
+# 数据库不在默认路径时：
+qingzhou theme reset --env-file /opt/qingzhou/qingzhou.env
+```
+
+`qingzhou theme status` 和 `theme reset` 读写的是同一行 `theme_active_state`。正在运行的面板下一次请求就会读到新值，不必为了这次恢复再重启。`theme reset` 把全站默认清回内置 Vue，并清掉回滚目标；不删除已安装的主题包。`QZ_THEME` 写在环境里，改完仍要重启进程才会生效。确认面板恢复后可以去掉 `QZ_THEME` 再重启。
+
+浏览器试用写在 HttpOnly Cookie `qz_theme_trial` 里，并绑定当时的管理员登录会话。退出登录、会话被吊销、账号被封禁或降级后，试用立即失效。内置 Vue 会在试用到期（`trialExp`）后数秒整页刷新；外部主题要自己做这件事，不要停在「约 1 分钟后自动恢复」。开发约定（试用条、CSP、`window.__QZ_THEME__`）见 [主题开发指南](docs/theme-development.md)。
 
 ---
 
@@ -331,7 +394,7 @@ systemctl daemon-reload && systemctl enable --now qingzhou
 |---|---|
 | 后端 | Go 1.25，路由 `go-chi/v5`，鉴权 `golang-jwt/v5` |
 | 数据库 | SQLite（`modernc.org/sqlite`，纯 Go 免 CGO，WAL 模式） |
-| 前端 | Vue 3 + Vite 单页应用，构建产物由 `embed.FS` 编进二进制（**改前端必须先 `vite build`**），手绘 SVG 图表 + `qrcode-generator` |
+| 前端 | Vue 3 + Vite + Naive UI，构建产物由 `embed.FS` 编进二进制（**改前端必须先 `vite build`**）。默认就是这套页面；可选主题包可整页替换。图表为手绘 SVG，订阅二维码用 `qrcode` |
 | sing-box 对接 | `internal/singbox`（配置生成 / 分享链接 / Reality 密钥）、`sbproc`（写→check→原子替换→reload）、`sbstats`（手写 gRPC-over-h2c 读 v2ray 统计）、`sbctl`（编排）、`sshctl`（多机下发）、`acmesh`（ACME 证书签发 / 续期） |
 | 订阅转换 | `internal/subconv`：vless/vmess/ss/trojan/hysteria2/tuic ↔ base64 / Clash / sing-box / Surge，注入优选组 + 防泄漏分流模板 |
 
@@ -341,9 +404,9 @@ systemctl daemon-reload && systemctl enable --now qingzhou
 
 鉴权：`Authorization: Bearer <JWT 或 API Token>` 或 `qz_token` Cookie。
 
-机器用 **API Token**（`qz_at_…`，管理页 `/admin/api-tokens`）：可 scope / 过期 / 吊销；首批 scope 为 `stats:read`、`users:read`、`nodes:read`、`servers:read`、`backup:write`。Token **不能**调用 `update/*`；管理 Token 本身只能用管理员登录会话。明文只在创建时返回一次，库内仅存哈希。
+机器用 **API Token**（`qz_at_…`，管理页 `/admin/api-tokens`）：可 scope / 过期 / 吊销。REST scope 为 `stats:read`、`users:read`、`nodes:read`、`servers:read`、`backup:write`。MCP scope 为 `mcp:read`、`mcp:nodes`、`mcp:servers`、`mcp:users`、`mcp:settings`（只用于 `/mcp`，不放宽上述 REST；预设 `mcp-readonly` / `mcp-ops` / `mcp-admin`）。Token **不能**调用 `update/*` 或主题管理接口；管理 Token 本身只能用管理员登录会话。明文只在创建时返回一次，库内仅存哈希。
 
-- **公开**：`GET /api/health`、`GET /api/config`、`POST /api/auth/{login,register,forgot,reset}`、`GET /api/auth/verify`、`/api/auth/oauth2/*`、`GET /sub/{token}`（聚合订阅，UA 自适应或 `?format=clash|singbox|surge`）、`GET /install-singbox.sh`、`GET /api/monitor/{public,heatmap,install.sh,agent/{arch}}`
+- **公开**：`GET /api/health`、`GET /api/config`、`POST /api/auth/{login,register,forgot,reset}`、`GET /api/auth/verify`、`/api/auth/oauth2/*`、`GET /sub/{token}`（聚合订阅，UA 自适应或 `?format=clash|singbox|surge`）、`GET /install-singbox.sh`、`GET /api/monitor/{public,heatmap,install.sh,agent/{arch}}`、`GET /_qz/recovery`、`POST /_qz/recovery/action`（主题应急页；动作要管理员本地密码）
 - **用户**：`/api/user/{dashboard,plans,subscription,reset-sub,reset-node-creds,packages,purchase,orders,points,points/redeem,announcements,sessions,nodes,proxies,stats/traffic,password,email,notifications/email,telegram,oauth2}`、`GET /api/auth/me`
 - **管理**：
   - 业务 `/api/admin/{users,user-groups,packages,orders,reg-codes,point-codes,announcements,help,settings,tokens,oauth2,onboarding,manual-notifications,ops-recipients,upstreams}`（含 `orders/{id}/refund-preview`、`packages/{id}/retire`；`tokens` 为 API Token 创建/列表/吊销）
@@ -353,12 +416,14 @@ systemctl daemon-reload && systemctl enable --now qingzhou
   - 统计 `/api/admin/stats/{overview,traffic,distribution,packages,users,audience,usage,usage/users,usage/packages,usage/machine}`；逐用户中转计量 `/api/admin/relay-metering/*`（含 `preflight`）
   - 监控 `/api/admin/monitor/{dashboard,servers,heatmap,health-timeline,alerts}`（含 `servers/{id}/traffic-status`）
   - 运维 `/api/admin/{backup,backups,rebuild,update/*}`（`update` 含 `check`/`apply`/`releases`/`rollback`/`status`/`snapshots`）
+  - 主题 `/api/admin/themes`（`catalog`、`upload`、`install`、`install-status`、`trial`、`activate`、`rollback`、`DELETE /{id}/{version}`）。需管理员登录会话，不接受 API Token
 
 ---
 
 ## 📖 文档
 
 - **[部署与配置手册](docs/部署与配置手册.md)** —— 从零把面板 + sing-box 跑起来、多落地、协议选型、运维排错。
+- **[主题开发指南](docs/theme-development.md)** —— 主题包结构、试用条、目录签名、`/_qz/recovery` 与 `qingzhou theme reset`。
 - **[订阅使用指南](docs/订阅使用指南.md)** —— 面向普通用户：各客户端导入、智能优选、分流、常见问题。
 - **[OAuth2 / OIDC 接入](docs/oauth2.md)**、**[业务邮件](docs/business-email.md)**、**[积分兑换码](docs/point-redemption.md)**、**[部署检查清单](docs/admin-onboarding.md)**、**[机器用量报表](docs/admin-usage-report.md)**
 - **[中转计量说明](docs/TRAFFIC_METERING.md)** · **[协议矩阵](docs/TRAFFIC_PROTOCOL_MATRIX.md)** · **[Trojan 握手修复](docs/CORE_TROJAN_HANDSHAKE_FIX.md)** · **[灾备与恢复](docs/disaster-recovery.md)** · **[数据库迁移](docs/database-migrations.md)**
@@ -383,18 +448,19 @@ go vet ./...     # 静态检查通过
 只能证明下载没损坏，不能证明是本项目发的——有了签名，即使发布渠道被攻破也推不动
 恶意版本。
 
-**普通使用者和贡献者不用管这一节**：`go build` 出来的二进制没有公钥，就不校验签名，
-和以前完全一样。
+**普通使用者和贡献者不用管这一节**。`go build` 出来的二进制没有升级包公钥（`updater.ReleasePublicKey` 默认为空），就不校验升级包签名，和以前一样。主题目录公钥是另一件事，源码里就有默认值，见上文「外观主题」。没有把目录公钥的默认值照搬到升级校验：升级校验一旦编进公钥，缺少 `.sig` 的包会被拒绝，而 `release.yml` 在没有 `RELEASE_PUBLIC_KEY` 时会故意发布未签名产物。`-X` 仍可分别覆盖 `updater.ReleasePublicKey` 和 `themes.CatalogPublicKey`。
 
-自己 fork 后要发版，一次性配置：
+本仓库的 `RELEASE_SIGNING_KEY` 已经配好。不要重新生成：已安装面板信任公钥 `6aZJh1fIBSQKxBiCOFIyTRn/9yVvWOuKXZ88o6KLzWs=`。
+
+自己 fork、而且尚未配置密钥时，才需要生成一对：
 
 ```bash
 go run ./tools/sign -genkey     # 在自己机器上生成，私钥不要进 CI
 ```
 
 把私钥存为仓库 Actions secret `RELEASE_SIGNING_KEY`，公钥存为 `RELEASE_PUBLIC_KEY`。
-`.github/workflows/release.yml` 会自动把公钥编进二进制、给产物签名并上传 `.sig`。
-两个 secret 都不配时 workflow 照常发布，只是产物不带签名。
+`.github/workflows/release.yml` 会用 `RELEASE_PUBLIC_KEY` 编进升级包公钥、给产物签名并上传 `.sig`。它不会改目录公钥。
+两个 secret 都不配时 workflow 照常发布，升级包不带签名，面板也不校验升级包。主题目录仍用源码里的官方公钥。fork 要换成自己的目录公钥时，另设 `THEME_CATALOG_PUBLIC_KEY`，并用同一把私钥重签 `themes/catalog.json`；签名对不上则这次发行构建失败。
 
 ---
 

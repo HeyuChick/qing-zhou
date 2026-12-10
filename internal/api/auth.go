@@ -11,15 +11,16 @@ import (
 	"qingzhou/internal/auth"
 	"qingzhou/internal/idgen"
 	"qingzhou/internal/store"
+	"qingzhou/internal/themes"
 	"qingzhou/internal/version"
 )
 
 type ctxKey string
 
 const (
-	ctxUserID   ctxKey = "uid"
-	ctxRole     ctxKey = "role"
-	ctxJti      ctxKey = "jti"
+	ctxUserID    ctxKey = "uid"
+	ctxRole      ctxKey = "role"
+	ctxJti       ctxKey = "jti"
 	ctxAuthKind  ctxKey = "auth_kind" // "jwt" | "api_token"
 	ctxScopes    ctxKey = "scopes"    // []string when auth_kind=api_token
 	ctxTokenID   ctxKey = "token_id"
@@ -207,6 +208,9 @@ func (a *API) handleLogout(w http.ResponseWriter, r *http.Request) {
 		HttpOnly: true,
 		MaxAge:   -1,
 	})
+	// Drop the theme trial with the session. Replaying the old cookie fails
+	// closed because the session id inside it no longer exists.
+	themes.ClearTrialCookie(w, a.isHTTPS(r))
 	ok(w, nil)
 }
 
@@ -289,14 +293,15 @@ func userView(u *store.User) J {
 		email = u.Email.String
 	}
 	return J{
-		"id":             u.ID,
-		"username":       u.Username,
-		"email":          email,
-		"email_verified": u.EmailVerified,
-		"email_gate_exempt": u.EmailGateExempt,
-		"role":           u.Role,
-		"is_admin":       u.Role == "admin",
-		"status":         u.Status,
-		"points":         u.Points,
+		"id":                    u.ID,
+		"username":              u.Username,
+		"email":                 email,
+		"email_verified":        u.EmailVerified,
+		"email_gate_exempt":     u.EmailGateExempt,
+		"email_change_via_oidc": u.PasswordHash == "!oauth2",
+		"role":                  u.Role,
+		"is_admin":              u.Role == "admin",
+		"status":                u.Status,
+		"points":                u.Points,
 	}
 }

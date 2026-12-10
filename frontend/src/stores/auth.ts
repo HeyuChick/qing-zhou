@@ -8,6 +8,7 @@ export interface User {
   email: string
   email_verified: boolean
   email_gate_exempt?: boolean
+  email_change_via_oidc?: boolean
   role: string
   is_admin: boolean
   status: string
