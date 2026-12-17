@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net"
 	"strings"
+
+	"qingzhou/internal/routing"
 )
 
 // SingboxOptions tunes sing-box subscription rendering beyond the routing profile.
@@ -15,6 +17,11 @@ type SingboxOptions struct {
 	// 轻舟 strategy: new/default subscriptions omit stack; 1.14 users opt in via
 	// ?tun_stack=gvisor on the subscription URL.
 	LegacyTUNStack bool
+	// RuleSetDownload selects the 1.12 document or the 1.14–1.16 document.
+	// Zero keeps download_detour so older clients that work today keep working.
+	RuleSetDownload RuleSetDownload
+	// Overlay is nil unless a cn-direct or legacy subscription has rules.
+	Overlay *routing.Bundle
 }
 
 // Singbox renders a sing-box JSON config: a "proxy" selector over the parsed
@@ -141,8 +148,18 @@ func singboxWithProfile(proxies []*Proxy, template string, profile RoutingProfil
 	all = append(all, outs...)
 	all = append(all, map[string]any{"type": "direct", "tag": "direct"})
 	doc["outbounds"] = all
+	if opt.Overlay != nil && profile != ProfileProxyAll {
+		applySingboxOverlay(doc, opt.Overlay, len(sg.ai) > 0)
+	}
 	if profile != ProfileLegacy {
 		applySingboxRoutingProfile(doc, profile)
+	} else if opt.Overlay != nil && opt.Overlay.NeedsMainlandDNS() {
+		route, _ := doc["route"].(map[string]any)
+		if route == nil {
+			route = map[string]any{}
+			doc["route"] = route
+		}
+		ensureSingboxLocalResolver(doc, route)
 	}
 	if len(sg.ai) > 0 {
 		injectSingboxAIRoute(doc)
@@ -209,6 +226,9 @@ func singboxWithProfile(proxies []*Proxy, template string, profile RoutingProfil
 	// detour, mirroring the Clash injectNodeDomains fix (otherwise "TUN on → no
 	// network" for any node whose server is a domain).
 	injectSingboxDomains(doc, proxies)
+	// After every remote rule-set exists (template, overlay, CN, AI), rewrite
+	// the dial and the cache fields 1.16 removes. See RuleSetDownload.
+	applySingboxClientProfile(doc, opt.RuleSetDownload)
 
 	b, err := json.MarshalIndent(doc, "", "  ")
 	return string(b), err

@@ -266,3 +266,70 @@ qingzhou theme reset
 ```
 
 确认面板恢复后可以去掉 `QZ_THEME`，再重启。
+
+## 8. 分流规则契约（草稿）
+
+`apiContract` 仍是 `1`。主题用公开接口 `GET /api/config` 的 `capabilities.routing_rules` 判断要不要画分流界面：缺字段或 `0` 时不显示入口，也不要请求下面的接口。当前面板在这个能力为 `1` 时提供管理员规则库、订阅叠加，以及登录后的用户接口。
+
+成功响应仍是 `{"code":0,"msg":"","data":…}`。失败是 `{"code":<HTTP 状态>,"msg":"中文说明","data":null}`。校验失败时 `data.issues` 会带行号。变更请求带上一次响应里的 `version`，不一致返回 409，文案是「规则已被修改，请刷新后重试」。
+
+```
+GET /api/config
+  data.capabilities.routing_rules = 1
+```
+
+用户（需登录）：
+
+```
+GET    /api/user/routing
+PUT    /api/user/routing/policies/{id}/pref    { "enabled": true, "version": 17 }
+POST   /api/user/routing/rules                 { "name", "action", "text", "version" }
+PUT    /api/user/routing/rules/{id}            { "name", "action", "enabled", "text", "version" }
+DELETE /api/user/routing/rules/{id}?version=
+POST   /api/user/routing/rules/reorder         { "ids": [31, 32], "version": 18 }
+POST   /api/user/routing/parse                 { "text", "format"? }
+GET    /api/user/routing/rule-sets/{id}/entries?offset=&limit=&q=
+GET    /api/user/routing/effective?profile=cn-direct|proxy-all|legacy
+```
+
+`GET /api/user/routing` 的 `data` 含 `version`、`enabled`（总开关）、`permissions`（`user_rules` / `user_import` / `user_url_import`）、`limits`、`usage`、`has_ai_nodes`、`applies_to`（`cn-direct` 与 `legacy`）、`admin_rules`、`my_rules`。`admin_rules[].control` 为 `locked` 或 `optional`。锁定规则不能通过 `pref` 修改，服务端返回「管理员设定，不能修改」。`permissions.user_rules` 为 false 时，已有自建规则仍会返回，但暂停生效，增删改和排序会被拒绝。
+
+`profile=proxy-all` 的生效清单 `applies` 为 false，`items` 为空，说明全部代理不应用任何规则。base64 订阅本身不携带规则。
+
+导入预览与确认：
+
+```
+POST /api/user/routing/rules/import?dry_run=1
+POST /api/admin/routing/rule-sets/import?dry_run=1
+POST /api/user/routing/rules/import-url
+POST /api/admin/routing/rule-sets/import-url
+```
+
+`dry_run` 返回 `preview_id`（10 分钟内有效，每人最多保留 3 份）。确认时再提交 `{ "preview_id", "name", "action", "version" }`，不要把文件传第二次。过期返回 410，「预览已过期，请重新导入」。URL 导入只接受 http/https，内网地址返回「该地址指向内部网络，不允许导入」，HTML 页面返回「内容看起来是网页，不是规则文件」。用户 URL 导入默认关闭，并按每小时次数限制。
+
+大规则集不写进订阅正文。客户端改为下载：
+
+```
+GET /sub/{token}/rules/{set_id}.json|yaml|srs|txt|list
+```
+
+只允许下载该用户当前生效叠加里的规则集，响应带 `ETag`。`.srs` 原样返回，Clash 与 Surge 会跳过并在配置里说明。
+
+管理员预览：
+
+```
+POST /api/admin/routing/preview
+{ "user_id": 3, "profile": "cn-direct", "format": "clash" }
+```
+
+返回生效清单和叠加片段，不含节点或凭据，并写入审计日志。`profile=proxy-all` 时清单说明全部代理不应用规则。
+
+主题清单可以声明：
+
+```json
+{ "capabilities": { "routing_rules": 1 }, "requiresCapabilities": { "routing_rules": 1 } }
+```
+
+`capabilities` 表示主题自己做了分流页。没声明时，面板在主题首页注入「分流规则」入口，指向 `/_qz/routing`（用户）和 `/_qz/admin/routing`（管理员）。这两页由面板直接返回，不依赖主题，功能与内置页面相同。`requiresCapabilities` 超过面板能力时，安装和激活会被拒绝。
+
+直连且匹配 `geosite`/`geoip` 为 `cn` 的叠加规则，会在旧链接上补上与智能分流相同的国内 DNS。链接本身已是智能分流时不重复添加。全部代理不调整 DNS，也不应用规则。

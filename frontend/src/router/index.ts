@@ -30,6 +30,7 @@ const router = createRouter({
       children: [
         { path: 'dashboard', name: 'dashboard', component: () => import('@/views/UserDashboard.vue') },
         { path: 'sub', name: 'sub', component: () => import('@/views/UserSub.vue') },
+        { path: 'routing', name: 'user-routing', component: () => import('@/views/UserRouting.vue'), meta: { menuKey: '/sub' } },
         { path: 'shop', name: 'shop', component: () => import('@/views/UserShop.vue') },
         { path: 'orders', name: 'orders', component: () => import('@/views/UserOrders.vue') },
         { path: 'points', name: 'points', component: () => import('@/views/UserPoints.vue') },
@@ -42,6 +43,7 @@ const router = createRouter({
         { path: 'admin/packages', name: 'admin-packages', component: () => import('@/views/AdminPackages.vue'), meta: { requiresAdmin: true } },
         { path: 'admin/user-groups', name: 'admin-user-groups', component: () => import('@/views/AdminUserGroups.vue'), meta: { requiresAdmin: true } },
         { path: 'admin/nodes', name: 'admin-nodes', component: () => import('@/views/AdminNodes.vue'), meta: { requiresAdmin: true } },
+        { path: 'admin/routing', name: 'admin-routing', component: () => import('@/views/AdminRouting.vue'), meta: { requiresAdmin: true } },
         { path: 'admin/setup', name: 'admin-setup', component: () => import('@/views/AdminSetup.vue'), meta: { requiresAdmin: true } },
         { path: 'admin/singbox', name: 'admin-singbox', component: () => import('@/views/AdminSingbox.vue'), meta: { requiresAdmin: true } },
         { path: 'admin/certs', name: 'admin-certs', component: () => import('@/views/AdminCerts.vue'), meta: { requiresAdmin: true } },

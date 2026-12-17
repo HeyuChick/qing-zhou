@@ -77,6 +77,18 @@ func (s *Store) migrations() []migration {
 		{20, "email_rebind_session", func(tx *sql.Tx) error {
 			return execLegacyStatement(tx, `ALTER TABLE email_tokens ADD COLUMN session_jti TEXT NOT NULL DEFAULT ''`)
 		}},
+		{21, "routing_rules", func(tx *sql.Tx) error {
+			_, err := tx.Exec(routingSchema)
+			return err
+		}},
+		{22, "inbound_cert_repair", func(tx *sql.Tx) error {
+			_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS inbound_repairs (
+  inbound_id INTEGER PRIMARY KEY,
+  note TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+)`)
+			return err
+		}},
 	}
 }
 
@@ -85,7 +97,9 @@ func (s *Store) migrations() []migration {
 // applied marker committed in the very same transaction. A crash/failure rolls
 // back both DDL and data; the next startup retries only unfinished versions.
 func (s *Store) Migrate() error {
-	if err := s.runMigrations(s.migrations()); err != nil {
+	chain := s.migrations()
+	s.backupBeforeMigrate(chain)
+	if err := s.runMigrations(chain); err != nil {
 		return err
 	}
 	// Expiry housekeeping is deliberately separate from one-shot migrations.
