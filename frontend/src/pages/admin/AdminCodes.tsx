@@ -1,0 +1,597 @@
+import { useEffect, useRef, useState } from 'react'
+import { useLocation } from 'react-router-dom'
+import { Ban, Copy, Eye, EyeOff, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import { apiDelete, apiGet, apiPost, apiPut } from '@/api'
+import { copyText } from '@/utils/clipboard'
+import { fmtDateTime } from '@/utils/format'
+import { useToast } from '@/contexts/ToastContext'
+import { FilterChoices } from '@/components/shared/FilterChoices'
+import { Button } from '@/components/ui/button'
+import { Badge } from '@/components/ui/badge'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Checkbox } from '@/components/ui/checkbox'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
+import { Pagination } from '@/components/shared/Pagination'
+import { EmptyState, ErrorState, LoadingState } from '@/components/shared/EmptyState'
+
+interface PointCode {
+  id: number
+  hint?: string
+  points: number
+  note?: string
+  status: string
+  redeemed_username?: string
+  redeemed_at?: number
+  expires_at?: number
+  created_at?: number
+}
+
+interface RegCode {
+  id: number
+  code?: string
+  max_uses?: number
+  used?: number
+  enabled?: boolean
+  note?: string
+  created_at: number
+  group_ids?: number[]
+  uses?: Array<{ user_id: number; username: string; email: string; used_at: number }>
+}
+interface CodeGroup { id: number; name: string }
+type RegStatus = 'all' | 'available' | 'exhausted' | 'disabled'
+const regStatusOf = (r: RegCode): Exclude<RegStatus, 'all'> => r.enabled === false ? 'disabled' : (r.max_uses ?? 0) > 0 && (r.used ?? 0) >= r.max_uses! ? 'exhausted' : 'available'
+const regLabels = { disabled: '已停用', exhausted: '已用尽', available: '可用' }
+type PointStatus = 'all' | 'unused' | 'used' | 'disabled' | 'expired'
+const pointLabels: Record<string, string> = { unused: '未使用', used: '已核销', disabled: '已停用', expired: '已过期', active: '未使用' }
+const pointBatchSize = 100
+const displayError = (e: unknown, message: string) => e instanceof Error ? e.message : message
+function pointMatches(code: PointCode, query: string) {
+  const q = query.trim().toLowerCase()
+  return !q || [code.hint, code.note, code.redeemed_username].some((v) => v?.toLowerCase().includes(q))
+}
+async function getCodeList<T>(path: string, signal?: AbortSignal) {
+  const data = await apiGet<T[]>(path, { signal })
+  if (!Array.isArray(data)) throw new Error('接口未返回有效列表')
+  return data
+}
+
+
+function maskCode(code: string) {
+  if (code.length <= 6) return '••••••'
+  return `${code.slice(0, 3)}••••${code.slice(-3)}`
+}
+
+export function AdminCodes() {
+  const location = useLocation()
+  const toast = useToast()
+
+  const [tab, setTab] = useState<'point' | 'reg'>(
+    location.pathname.includes('reg-codes') ? 'reg' : 'point',
+  )
+  const [pointCodes, setPointCodes] = useState<PointCode[]>([])
+  const [pointStatus, setPointStatus] = useState<PointStatus>('all')
+  const [pointQuery, setPointQuery] = useState('')
+  const [pointHasMore, setPointHasMore] = useState(false)
+  const [pointLoading, setPointLoading] = useState(true)
+  const [pointMoreLoading, setPointMoreLoading] = useState(false)
+  const [pointError, setPointError] = useState('')
+  const [pointMoreError, setPointMoreError] = useState('')
+  const [pointRefresh, setPointRefresh] = useState(0)
+  const pointHistory = useRef<AbortController | undefined>(undefined)
+  const [pointPage, setPointPage] = useState(1)
+  const [regCodes, setRegCodes] = useState<RegCode[]>([])
+  const [regStatus, setRegStatus] = useState<RegStatus>('all')
+  const [regQuery, setRegQuery] = useState('')
+  const [issuedRegs, setIssuedRegs] = useState<string[]>([])
+  const [regError, setRegError] = useState('')
+  const [regLoading, setRegLoading] = useState(true)
+  const [regRefresh, setRegRefresh] = useState(0)
+  const [regPage, setRegPage] = useState(1)
+  const [codeGroups, setCodeGroups] = useState<CodeGroup[]>([])
+  const [groupsLoading, setGroupsLoading] = useState(true)
+  const [groupsError, setGroupsError] = useState('')
+  const [groupsRefresh, setGroupsRefresh] = useState(0)
+  const [issuedPlain, setIssuedPlain] = useState<Array<PointCode & { code: string }>>([])
+
+  const [revealed, setRevealed] = useState<Record<string, boolean>>({})
+  const [regDelete, setRegDelete] = useState<RegCode>()
+  const [deleting, setDeleting] = useState(false)
+  const [record, setRecord] = useState<{ mode: 'point' | 'reg'; id: number }>()
+  const [selectedPointIds, setSelectedPointIds] = useState<number[]>([])
+  const [pageSize, setPageSize] = useState(20)
+
+  const [genCount, setGenCount] = useState('5')
+  const [genPoints, setGenPoints] = useState('100')
+  const [genDays, setGenDays] = useState('30')
+  const [genMaxUses, setGenMaxUses] = useState('1')
+  const [genNote, setGenNote] = useState('')
+  const [grantGroups, setGrantGroups] = useState<number[]>([])
+  const [generating, setGenerating] = useState(false)
+  const generatingLock = useRef(false)
+
+  const reloadPoints = () => { setPointRefresh((n) => n + 1); setSelectedPointIds([]); setPointPage(1) }
+  const reloadRegs = () => setRegRefresh((n) => n + 1)
+  const copy = async (value: string) => {
+    if (await copyText(value)) toast.success('已复制')
+    else toast.error('复制失败，请重试或手动选择文本')
+  }
+
+  useEffect(() => {
+    const request = new AbortController()
+    setPointLoading(true)
+    setPointError('')
+    setPointMoreError('')
+    setPointMoreLoading(false)
+    setPointHasMore(false)
+    void getCodeList<PointCode>(`/api/admin/point-codes?status=${pointStatus}`, request.signal).then((rows) => {
+      if (request.signal.aborted) return
+      setPointCodes(rows)
+      setPointHasMore(rows.length === pointBatchSize)
+    }).catch((e: unknown) => {
+      if (!request.signal.aborted) setPointError(displayError(e, '加载积分兑换码失败'))
+    }).finally(() => { if (!request.signal.aborted) setPointLoading(false) })
+    return () => { request.abort(); pointHistory.current?.abort(); pointHistory.current = undefined }
+  }, [pointStatus, pointRefresh])
+
+  useEffect(() => {
+    const request = new AbortController()
+    setRegLoading(true)
+    setRegError('')
+    void getCodeList<RegCode>('/api/admin/reg-codes', request.signal).then((rows) => {
+      if (request.signal.aborted) return
+      setRegCodes(rows)
+    }).catch((e: unknown) => {
+      if (!request.signal.aborted) setRegError(displayError(e, '加载注册码失败'))
+    }).finally(() => { if (!request.signal.aborted) setRegLoading(false) })
+    return () => request.abort()
+  }, [regRefresh])
+
+  const regTerm = regQuery.trim().toLowerCase()
+  const filteredRegs = regCodes.filter(r => (regStatus === 'all' || regStatusOf(r) === regStatus) &&
+    (!regTerm || [r.code, r.note, ...((r.uses || []).flatMap(u => [u.username, u.email]))].some(v => v?.toLowerCase().includes(regTerm))))
+  useEffect(() => setRegPage((n) => Math.min(n, Math.max(1, Math.ceil(filteredRegs.length / pageSize)))), [filteredRegs.length, pageSize])
+
+  useEffect(() => {
+    if (tab !== 'reg') return
+    const request = new AbortController()
+    setGroupsLoading(true)
+    setGroupsError('')
+    void getCodeList<CodeGroup>('/api/admin/user-groups', request.signal).then((rows) => {
+      if (request.signal.aborted) return
+      setCodeGroups(rows)
+      setGrantGroups((ids) => ids.filter((id) => rows.some((row) => row.id === id)))
+    }).catch((e: unknown) => {
+      if (!request.signal.aborted) setGroupsError(displayError(e, '加载注册用户组失败'))
+    }).finally(() => { if (!request.signal.aborted) setGroupsLoading(false) })
+    return () => request.abort()
+  }, [tab, groupsRefresh])
+
+  const goPointPage = async (n: number) => {
+    const matchCount = pointCodes.filter((row) => pointMatches(row, pointQuery)).length
+    if ((n - 1) * pageSize < matchCount || n === 1) {
+      setPointPage(n)
+      return
+    }
+    const last = pointCodes[pointCodes.length - 1]?.id
+    if (!pointHasMore || !last || pointHistory.current) return
+    const request = new AbortController()
+    pointHistory.current = request
+    setPointMoreLoading(true)
+    setPointMoreError('')
+    try {
+      const params = new URLSearchParams({ status: pointStatus, before: String(last) })
+      const rows = await getCodeList<PointCode>(`/api/admin/point-codes?${params}`, request.signal)
+      if (request.signal.aborted) return
+      const seen = new Set(pointCodes.map((row) => row.id))
+      const added = rows.filter((row) => row.id < last && !seen.has(row.id))
+      setPointCodes([...pointCodes, ...added])
+      setPointHasMore(rows.length === pointBatchSize && added.length > 0)
+      if ((n - 1) * pageSize < matchCount + added.filter((row) => pointMatches(row, pointQuery)).length) setPointPage(n)
+    } catch (e: unknown) {
+      if (!request.signal.aborted) setPointMoreError(displayError(e, '读取较早记录失败，请重试下一页'))
+    } finally {
+      if (!request.signal.aborted) {
+        pointHistory.current = undefined
+        setPointMoreLoading(false)
+      }
+    }
+  }
+
+  const handleGeneratePoints = async () => {
+    const count = Number(genCount), points = Number(genPoints), days = Number(genDays)
+    if (!Number.isInteger(count) || count < 1 || count > 100 || !Number.isInteger(points) || points < 1 || points > 1_000_000_000
+        || !Number.isInteger(days) || days < 1 || days > 3650 || [...genNote.trim()].length > 256) {
+      toast.error('请填写有效的面额、数量、有效期和备注'); return
+    }
+    if (generatingLock.current) return
+    generatingLock.current = true
+    setGenerating(true)
+    try {
+      const res = await apiPost<{ codes?: Array<PointCode & { code: string }> }>('/api/admin/point-codes/generate', { count, points, days, note: genNote.trim() })
+      const issued = Array.isArray(res?.codes) ? res.codes.filter((row) => Number.isSafeInteger(row?.id) && typeof row.code === 'string' && row.code) : []
+      setIssuedPlain(issued)
+      setRevealed({})
+      if (issued.length) toast.success(`已签发 ${issued.length} 条积分兑换码（明文仅本次显示）`)
+      else toast.error('接口未返回新码明文，请查看列表，不要重复签发')
+      if (pointStatus !== 'all') setPointStatus('all')
+      setPointQuery('')
+      reloadPoints()
+    } catch (e: unknown) {
+      toast.error(displayError(e, '签发失败'))
+    } finally {
+      generatingLock.current = false
+      setGenerating(false)
+    }
+  }
+
+  const handleDisablePoints = async (ids: number[]) => {
+    if (!ids.length) return
+    try {
+      const res = await apiPost<{ disabled: number }>('/api/admin/point-codes/disable', { ids })
+      if (typeof res?.disabled === 'number') toast.success(`实际停用 ${res.disabled} 条积分码`)
+      else toast.success('已提交停用，请核对最新状态')
+      reloadPoints()
+    } catch (e: unknown) { toast.error(displayError(e, '停用失败')) }
+  }
+
+  const handleGenerateReg = async () => {
+    const count = Number(genCount), maxUses = Number(genMaxUses)
+    if (!Number.isInteger(count) || count < 1 || count > 200 || !genMaxUses.trim() || !Number.isSafeInteger(maxUses) || maxUses < 0) {
+      toast.error('请输入 1–200 的签发数量，以及非负的整数使用次数'); return
+    }
+    if (groupsLoading || groupsError || generatingLock.current) return
+    generatingLock.current = true
+    setGenerating(true)
+    try {
+      const res = await apiPost<{ codes?: string[] }>('/api/admin/reg-codes/generate', {
+        count, max_uses: maxUses, note: genNote.trim(), group_ids: grantGroups,
+      })
+      const issued = Array.isArray(res?.codes) ? res.codes.filter(code => typeof code === 'string' && code.length > 0) : []
+      setIssuedRegs(issued)
+      if (issued.length) toast.success(`已签发 ${issued.length} 条注册码`)
+      else toast.error('签发结果未确认，请先查看列表')
+      setRegStatus('all')
+      setRegQuery('')
+      setRegPage(1)
+      reloadRegs()
+    } catch (e: unknown) {
+      toast.error(displayError(e, '签发失败'))
+      // An interrupted batch may have created some codes; always refresh.
+      reloadRegs()
+    } finally {
+      generatingLock.current = false
+      setGenerating(false)
+    }
+  }
+
+  const pointMatchesList = pointCodes.filter((row) => pointMatches(row, pointQuery))
+  const pagedPoints = pointMatchesList.slice((pointPage - 1) * pageSize, pointPage * pageSize)
+  const pagedRegs = filteredRegs.slice((regPage - 1) * pageSize, regPage * pageSize)
+  const pointCanNext = pointPage * pageSize < pointMatchesList.length || pointHasMore
+  const pointCountLabel = pointMoreLoading
+    ? `第 ${pointPage} 页 · 读取较早记录中…`
+    : pointHasMore
+      ? `第 ${pointPage} 页 · 已载入${pointQuery.trim() ? '匹配' : ''} ${pointMatchesList.length} 条 · 总数未知`
+      : undefined
+
+  return (
+    <div className="g87 g87-stack">
+      <div className="g87-title">
+        <div>
+          <h1>码管理</h1>
+          <p>码默认遮蔽；每条独立提供显隐与复制。历史摘要仅保留不可逆哈希，明确标注原码不可恢复。</p>
+        </div>
+        <Button variant="outline" size="sm" onClick={tab === 'point' ? reloadPoints : reloadRegs}>
+          <RefreshCw className="h-3.5 w-3.5" /> 刷新
+        </Button>
+      </div>
+
+      <Tabs
+        value={tab}
+        onValueChange={(v) => {
+          setTab(v as 'point' | 'reg')
+          setRevealed({})
+          setRecord(undefined)
+        }}
+      >
+        <TabsList>
+          <TabsTrigger value="point">积分兑换码</TabsTrigger>
+          <TabsTrigger value="reg">注册码</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="point" className="g87-stack">
+          <div className="g87-panel">
+            <div className="g87-toolbar">
+              <div className="g87-field w-24">
+                <Label htmlFor="pc-cnt">数量</Label>
+                <Input id="pc-cnt" type="number" value={genCount} onChange={(e) => setGenCount(e.target.value)} />
+              </div>
+              <div className="g87-field w-28">
+                <Label htmlFor="pc-pts">面额积分</Label>
+                <Input id="pc-pts" type="number" value={genPoints} onChange={(e) => setGenPoints(e.target.value)} />
+              </div>
+              <div className="g87-field w-28">
+                <Label htmlFor="pc-days">有效天数</Label>
+                <Input id="pc-days" type="number" value={genDays} onChange={(e) => setGenDays(e.target.value)} />
+              </div>
+              <div className="g87-field min-w-[160px] flex-1">
+                <Label htmlFor="pc-note">备注（可选）</Label>
+                <Input id="pc-note" value={genNote} onChange={(e) => setGenNote(e.target.value)} />
+              </div>
+              <Button disabled={generating} onClick={handleGeneratePoints}>
+                <Plus className="h-4 w-4" /> 批量签发
+              </Button>
+              {selectedPointIds.length > 0 && (
+                <Button variant="destructive" onClick={() => handleDisablePoints(selectedPointIds)}>
+                  <Ban className="h-3.5 w-3.5" /> 停用所选 ({selectedPointIds.length})
+                </Button>
+              )}
+            </div>
+
+            {issuedPlain.length > 0 && (
+              <div className="g87-inset mt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <strong>本次签发 {issuedPlain.length} 条，明文仅当前页面可用</strong>
+                <Button size="sm" variant="outline" onClick={() => copy(issuedPlain.map((row) => row.code).join('\n'))}>复制全部新码</Button>
+              </div>
+            )}
+          </div>
+          <div className="g87-toolbar">
+            <FilterChoices label="兑换码状态" value={pointStatus} options={[[ 'all', '全部状态' ], ['unused', pointLabels.unused], ['used', pointLabels.used], ['disabled', pointLabels.disabled], ['expired', pointLabels.expired]]}
+              onChange={value => { setPointStatus(value as PointStatus); setPointPage(1); setSelectedPointIds([]) }} />
+            <label className="g87-field w-52">搜索已载入记录
+              <Input type="search" value={pointQuery} onChange={(e) => {
+                if (pointHistory.current) { pointHistory.current.abort(); pointHistory.current = undefined; setPointMoreLoading(false) }
+                setPointQuery(e.target.value); setPointPage(1); setSelectedPointIds([])
+              }} placeholder="尾号、备注或核销账号" />
+            </label>
+          </div>
+          {pointLoading ? <LoadingState text="加载积分兑换码…" /> : pointError ? <ErrorState message={pointError} onRetry={reloadPoints} /> :
+            <>
+              {!pagedPoints.length && <EmptyState title={pointQuery ? '已载入的记录中未找到匹配项' : '暂无积分兑换码'} />}
+              {pagedPoints.length > 0 &&
+              <div className="g87-panel g87-table">
+                <table className="g88-record-table">
+                  <thead>
+                    <tr>
+                      <th className="g88-check-cell">选</th>
+                      <th>兑换码</th>
+                      <th>积分</th>
+                      <th>备注</th>
+                      <th className="g88-status-cell">状态</th>
+                      <th>核销用户</th>
+                      <th>到期时间</th>
+                      <th className="g88-actions-cell">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {pagedPoints.map((c) => {
+                      const fresh = issuedPlain.find((row) => row.id === c.id)?.code
+                      const key = `p-${c.id}`
+                      return (
+                      <tr key={c.id}>
+                        <td className="g88-check-cell">
+                          <Checkbox
+                            aria-label={`选择积分码 #${c.id}`}
+                            disabled={c.status !== 'unused' && c.status !== 'active'}
+                            checked={selectedPointIds.includes(c.id)}
+                            onCheckedChange={() =>
+                              setSelectedPointIds((prev) =>
+                                prev.includes(c.id) ? prev.filter((x) => x !== c.id) : [...prev, c.id],
+                              )
+                            }
+                          />
+                        </td>
+                        <td>
+                          {fresh ? <div className="g88-code">
+                            <code>{revealed[key] ? fresh : maskCode(fresh)}</code>
+                            <span className="g88-code-tools">
+                              <Button size="icon" variant="ghost" aria-label={revealed[key] ? '隐藏积分码' : '显示积分码'} onClick={() => setRevealed((r) => ({ ...r, [key]: !r[key] }))}>{revealed[key] ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}</Button>
+                              <Button size="icon" variant="ghost" aria-label="复制积分码" onClick={() => copy(fresh)}><Copy className="h-3.5 w-3.5" /></Button>
+                            </span>
+                          </div> : <span className="g88-hash-note">{c.hint || '••••'} · 原码不可恢复</span>}
+                        </td>
+                        <td className="font-semibold tabular-nums">{c.points}</td>
+                        <td>{c.note || '—'}</td>
+                        <td className="g88-status-cell">
+                          <Badge
+                            variant={
+                              c.status === 'unused' || c.status === 'active'
+                                ? 'ok'
+                                : c.status === 'used'
+                                  ? 'default'
+                                  : 'danger'
+                            }
+                          >
+                            {pointLabels[c.status] || c.status}
+                          </Badge>
+                        </td>
+                        <td>{c.redeemed_username || '—'}</td>
+                        <td className="tabular-nums">{c.expires_at ? fmtDateTime(c.expires_at) : '—'}</td>
+                        <td className="g88-actions-cell">
+                          <div className="g88-row-actions">
+                            <Button size="sm" variant="outline" onClick={() => setRecord({ mode: 'point', id: c.id })}>使用记录</Button>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              disabled={c.status !== 'unused' && c.status !== 'active'}
+                              onClick={() => handleDisablePoints([c.id])}
+                            >
+                              停用
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    )})}
+                  </tbody>
+                </table>
+              </div>}
+              {pointMoreError && <p role="alert" className="text-sm text-[var(--status-danger)]">{pointMoreError}</p>}
+              {(pointMatchesList.length > 0 || pointHasMore) && <Pagination page={pointPage} pageSize={pageSize} total={pointMatchesList.length} onPageChange={goPointPage}
+                onPageSizeChange={(size) => { if (pointHistory.current) { pointHistory.current.abort(); pointHistory.current = undefined; setPointMoreLoading(false) } setPageSize(size); setPointPage(1); setRegPage(1) }}
+                hasNextPage={pointCanNext && !pointMoreLoading} countLabel={pointCountLabel} />}
+            </>
+          }
+        </TabsContent>
+
+        <TabsContent value="reg" className="g87-stack">
+          <div className="g87-panel">
+            <div className="g87-toolbar">
+              <div className="g87-field w-24">
+                <Label htmlFor="rc-cnt">数量</Label>
+                <Input id="rc-cnt" type="number" value={genCount} onChange={(e) => setGenCount(e.target.value)} />
+              </div>
+              <div className="g87-field w-28">
+                <Label htmlFor="rc-uses">可用次数 (0=不限)</Label>
+                <Input id="rc-uses" type="number" value={genMaxUses} onChange={(e) => setGenMaxUses(e.target.value)} />
+              </div>
+              <div className="g87-field min-w-[160px] flex-1">
+                <Label htmlFor="rc-note">备注</Label>
+                <Input id="rc-note" value={genNote} onChange={(e) => setGenNote(e.target.value)} />
+              </div>
+              <Button disabled={generating || groupsLoading || !!groupsError} onClick={handleGenerateReg}>
+                <Plus className="h-4 w-4" /> 批量签发
+              </Button>
+            </div>
+          </div>
+
+          <div className="g87-panel">
+            <fieldset disabled={groupsLoading || !!groupsError} className="space-y-2">
+              <legend className="text-sm font-medium">兑换后加入的用户组（可选）</legend>
+              {groupsLoading ? <LoadingState text="加载可选用户组…" /> : groupsError ? <p role="alert" className="text-xs text-[var(--status-danger)]">{groupsError}</p> :
+                codeGroups.length ? <div className="flex flex-wrap gap-3 text-xs">{codeGroups.map((group) => <label htmlFor={`code-grant-${group.id}`} key={group.id} className="inline-flex items-center gap-2">
+                  <Checkbox id={`code-grant-${group.id}`} checked={grantGroups.includes(group.id)}
+                    onCheckedChange={(checked) => setGrantGroups((ids) => checked ? [...ids, group.id] : ids.filter((id) => id !== group.id))} />
+                  {group.name}
+                </label>)}</div> : <p className="text-xs text-muted-foreground">暂无可选用户组</p>}
+            </fieldset>
+            {groupsError && <Button size="sm" variant="outline" className="mt-2" onClick={() => setGroupsRefresh((n) => n + 1)}>重试读取用户组</Button>}
+          </div>
+
+          {issuedRegs.length > 0 && <div className="g87-panel flex flex-wrap items-center gap-2">
+            <span>本次签发 {issuedRegs.length} 个注册码</span>
+            <Button size="sm" variant="outline" onClick={() => void copy(issuedRegs.join('\n'))}><Copy size={14} />复制全部新注册码</Button>
+          </div>}
+          <div className="g87-toolbar">
+            <FilterChoices label="注册码状态" value={regStatus} options={[[ 'all', '全部状态' ], ['available', '可用'], ['exhausted', '已用尽'], ['disabled', '已停用']]}
+              onChange={value => { setRegStatus(value as RegStatus); setRegPage(1) }} />
+            <Input aria-label="搜索注册码" className="max-w-xs" placeholder="搜索注册码、备注或核销用户" value={regQuery} onChange={e => {setRegQuery(e.target.value); setRegPage(1)}} />
+          </div>
+          {regLoading ? <LoadingState text="加载注册码…" /> : regError ? <ErrorState message={regError} onRetry={reloadRegs} /> : filteredRegs.length === 0 ? (
+            <EmptyState title={regCodes.length ? '没有匹配的注册码' : '暂无注册码'} />
+          ) : (
+            <>
+              <div className="g87-panel g87-table">
+                <table className="g88-record-table">
+                  <thead>
+                    <tr>
+                      <th>注册码</th>
+                      <th>使用次数</th>
+                      <th>备注</th>
+                      <th className="g88-status-cell">状态</th>
+                      <th>创建时间</th>
+                      <th className="g88-actions-cell">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {pagedRegs.map((rc) => {
+                      const key = `r-${rc.id}`
+                      const shown = Boolean(revealed[key])
+                      const state = regStatusOf(rc)
+                      return (
+                        <tr key={rc.id}>
+                          <td>
+                            <div className="g88-code">
+                              <code className="font-mono">{rc.code ? (shown ? rc.code : maskCode(rc.code)) : '—'}</code>
+                              {rc.code && (
+                                <div className="g88-code-tools">
+                                  <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    aria-label={shown ? '隐藏注册码' : '显示注册码'}
+                                    onClick={() => setRevealed((r) => ({ ...r, [key]: !r[key] }))}
+                                  >
+                                    {shown ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                                  </Button>
+                                  <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    aria-label="复制注册码"
+                                    onClick={() => rc.code && copy(rc.code)}
+                                  >
+                                    <Copy className="h-3.5 w-3.5" />
+                                  </Button>
+                                </div>
+                              )}
+                            </div>
+                          </td>
+                          <td className="tabular-nums">
+                            {rc.used ?? 0} / {rc.max_uses ? rc.max_uses : '不限'}
+                          </td>
+                          <td>{rc.note || '—'}{Boolean(rc.group_ids?.length) && <div className="text-xs text-muted-foreground">用户组：{rc.group_ids?.map(id => codeGroups.find(g => g.id === id)?.name || `#${id}`).join('、')}</div>}</td>
+                          <td className="g88-status-cell">
+                            <Badge variant={state === 'available' ? 'ok' : state === 'exhausted' ? 'warn' : 'default'}>
+                              {regLabels[state]}
+                            </Badge>
+                          </td>
+                          <td className="tabular-nums">{fmtDateTime(rc.created_at)}</td>
+                          <td className="g88-actions-cell">
+                            <div className="g88-row-actions">
+                              <Button variant="outline" size="sm" onClick={() => setRecord({ mode: 'reg', id: rc.id })}>使用记录</Button>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={async () => {
+                                  try { await apiPut(`/api/admin/reg-codes/${rc.id}`, { enabled: rc.enabled === false }); reloadRegs() }
+                                  catch (e: unknown) { toast.error(displayError(e, '修改注册码状态失败')) }
+                                }}
+                              >
+                                {rc.enabled !== false ? '停用' : '启用'}
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                aria-label="删除注册码"
+                                onClick={() => setRegDelete(rc)}
+                              >
+                                <Trash2 className="h-3.5 w-3.5 text-[var(--status-danger)]" />
+                              </Button>
+                            </div>
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <Pagination page={regPage} pageSize={pageSize} total={filteredRegs.length} onPageChange={setRegPage} onPageSizeChange={(size) => { setPageSize(size); setPointPage(1); setRegPage(1) }} />
+            </>
+          )}
+        </TabsContent>
+      </Tabs>
+      <ConfirmDialog open={!!regDelete} onOpenChange={(open) => { if (!open && !deleting) setRegDelete(undefined) }}
+        title="删除此注册码？" description="删除后此码不能再使用，操作不可撤销。" confirmText="确认删除注册码"
+        destructive loading={deleting} onConfirm={async () => {
+          if (!regDelete || deleting) return
+          setDeleting(true)
+          try { await apiDelete(`/api/admin/reg-codes/${regDelete.id}`); toast.success('已删除注册码'); setRegDelete(undefined); setRecord(undefined); reloadRegs() }
+          catch (e: unknown) { toast.error(displayError(e, '删除注册码失败')) }
+          finally { setDeleting(false) }
+        }} />
+      {record && <section className="g87-panel space-y-2" aria-label="用码记录">
+        <div className="flex items-center justify-between gap-2"><h2 className="text-sm font-semibold">{record.mode === 'point' ? '积分兑换码' : '注册码'}使用记录</h2><Button size="sm" variant="outline" onClick={() => setRecord(undefined)}>关闭记录</Button></div>
+        {record.mode === 'point' ? (() => {
+          const item = pointCodes.find((code) => code.id === record.id)
+          return item?.redeemed_at ? <p className="text-xs">{item.redeemed_username || '账号已删除'} · {fmtDateTime(item.redeemed_at)}</p> : <p className="text-xs text-muted-foreground">没有核销记录</p>
+        })() : (() => {
+          const item = regCodes.find((code) => code.id === record.id)
+          const groups = item?.group_ids?.map((id) => codeGroups.find((group) => group.id === id)?.name ?? `#${id}`)
+          return <><p className="text-xs">绑定用户组：{groups?.join('、') || '无'}</p>{item?.uses?.length ? (
+            <ul className="grid gap-1 text-xs">{item.uses.map((use, i) => <li key={`${use.user_id}-${i}`}>{use.username || '账号已删除'} · {fmtDateTime(use.used_at)}</li>)}</ul>
+          ) : <p className="text-xs text-muted-foreground">没有注册使用记录</p>}</>
+        })()}
+      </section>}
+    </div>
+  )
+}

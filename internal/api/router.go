@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"sync"
@@ -30,11 +31,16 @@ const RequestTimeout = 30 * time.Second
 const ServerWriteTimeout = RequestTimeout + 15*time.Second
 
 type API struct {
-	sourceClient   *http.Client
-	upstreamClient *http.Client
-	pingSlots      chan struct{}
-	oauthSlots     chan struct{}
-	oauthFinalize  chan struct{}
+	sourceClient       *http.Client
+	upstreamClient     *http.Client
+	pingSlots          chan struct{}
+	serverTCPSlots     chan struct{}
+	serverTCPRate      *rateLimiter
+	serverTCPPerOrigin *rateLimiter
+	serverTCPLookup    func(context.Context, string) ([]net.IPAddr, error)
+	serverTCPDial      func(context.Context, string, string) (net.Conn, error)
+	oauthSlots         chan struct{}
+	oauthFinalize      chan struct{}
 
 	st       *store.Store
 	secret   []byte
@@ -180,18 +186,23 @@ func (a *API) sbScheduleServer(serverIDs ...int64) {
 func New(st *store.Store, secret []byte, mail *mailer.Mailer) *API {
 	a := &API{
 		st: st, secret: secret, mailer: mail,
-		sourceClient:   safeFetchClient(),
-		upstreamClient: &http.Client{Timeout: 20 * time.Second},
-		pingSlots:      make(chan struct{}, 64),
-		oauthSlots:     make(chan struct{}, 8),
-		oauthFinalize:  make(chan struct{}, 1),
-		authRL:         newRateLimiter(20, time.Minute),   // 20 auth attempts / IP / min
-		resendRL:       newRateLimiter(3, 10*time.Minute), // 3 verify resends / user / 10min
-		probeRL:        newRateLimiter(60, time.Minute),   // 60 probe reports / IP / min
-		redeemRL:       newRateLimiter(10, time.Minute),
-		redeemIPRL:     newRateLimiter(100, 10*time.Minute),
-		pwRL:           newRateLimiter(5, 10*time.Minute), // 5 修改密码 attempts / user / 10min
-		rebindRL:       newRateLimiter(3, 10*time.Minute), // 3 rebind mails / address or user / 10min
+		sourceClient:       safeFetchClient(),
+		upstreamClient:     &http.Client{Timeout: 20 * time.Second},
+		pingSlots:          make(chan struct{}, 64),
+		serverTCPSlots:     make(chan struct{}, 2),
+		serverTCPRate:      newRateLimiter(60, time.Minute),
+		serverTCPPerOrigin: newRateLimiter(1, 5*time.Second),
+		serverTCPLookup:    net.DefaultResolver.LookupIPAddr,
+		serverTCPDial:      (&net.Dialer{}).DialContext,
+		oauthSlots:         make(chan struct{}, 8),
+		oauthFinalize:      make(chan struct{}, 1),
+		authRL:             newRateLimiter(20, time.Minute),   // 20 auth attempts / IP / min
+		resendRL:           newRateLimiter(3, 10*time.Minute), // 3 verify resends / user / 10min
+		probeRL:            newRateLimiter(60, time.Minute),   // 60 probe reports / IP / min
+		redeemRL:           newRateLimiter(10, time.Minute),
+		redeemIPRL:         newRateLimiter(100, 10*time.Minute),
+		pwRL:               newRateLimiter(5, 10*time.Minute), // 5 修改密码 attempts / user / 10min
+		rebindRL:           newRateLimiter(3, 10*time.Minute), // 3 rebind mails / address or user / 10min
 		// Each address swap revokes the previous one, so a loop of them — a stuck
 		// retry, a double-click, a misbehaving script — leaves the user with a
 		// subscription that never stays valid long enough to import. Generous
@@ -300,20 +311,44 @@ func (a *API) Router() http.Handler {
 	r.Get("/api/monitor/public", a.handleMonitorPublic)
 	r.Get("/api/monitor/public/sparklines", a.handleMonitorPublicSparklines)
 	r.Get("/api/monitor/heatmap", a.handleMonitorPublicHeatmap)
+	r.Get("/api/monitor/public/health-timeline", a.handlePublicTrafficTimeline)
 
 	// Authenticated (any logged-in user)
 	r.Group(func(pr chi.Router) {
 		pr.Use(a.authMiddleware)
 		pr.Use(a.rejectAPIToken) // API tokens are admin-API only; never /api/user/*
 		pr.Get("/api/auth/me", a.handleMe)
+		pr.Get("/api/user/profile", a.handleGetProfile)
+		pr.Put("/api/user/profile", a.handleUpdateProfile)
 		pr.Post("/api/auth/logout", a.handleLogout)
 		pr.Get("/api/user/dashboard", a.handleDashboard)
 		pr.Get("/api/user/health-timeline", a.handleUserHealthTimeline)
 		pr.Get("/api/user/oauth2", a.handleUserOAuth)
 		pr.Post("/api/user/oauth2/bind", a.handleOAuthBind)
+		pr.Post("/api/user/oauth2/unbind", a.handleOAuthUnbind)
 		pr.Get("/api/user/plans", a.handleUserPlans)
 		pr.Put("/api/user/plans/{id}/auto-renew", a.handleUserPlanAutoRenew)
 		pr.Get("/api/user/subscription", a.handleSubscription)
+		pr.Get("/api/user/subscription/content", a.handleSubscriptionContent)
+		pr.Get("/api/user/preferences", a.handleUserGetPreferences)
+		pr.Put("/api/user/preferences", a.handleUserPutPreferences)
+		pr.Get("/api/user/notifications", a.handleUserNotifications)
+		pr.Post("/api/user/notifications/read", a.handleUserMarkNotificationsRead)
+		pr.Get("/api/user/sidebar-indicators", a.handleUserSidebarIndicators)
+		pr.Get("/api/user/tickets", a.handleUserListTickets)
+		pr.Post("/api/user/tickets", a.handleUserCreateTicket)
+		pr.Get("/api/user/tickets/{id}", a.handleUserGetTicket)
+		pr.Post("/api/user/tickets/{id}/messages", a.handleUserReplyTicket)
+		pr.Post("/api/user/tickets/{id}/close", a.handleUserCloseTicket)
+		pr.Get("/api/user/orders/{id}/refund-preview", a.handleUserRefundPreview)
+		pr.Post("/api/user/orders/{id}/refund-request", a.handleUserCreateRefundRequest)
+		pr.Get("/api/user/refund-requests", a.handleUserListRefundRequests)
+		pr.Get("/api/user/routing/library", a.handleUserRoutingLibraryList)
+		pr.Get("/api/user/routing/library/submissions", a.handleUserRoutingLibraryOwn)
+		pr.Post("/api/user/routing/library/submissions", a.handleUserRoutingLibrarySubmit)
+		pr.Get("/api/user/routing/library/{id}/changes", a.handleUserRoutingLibraryChanges)
+		pr.Get("/api/user/routing/library/{id}", a.handleUserRoutingLibraryDetail)
+		pr.Post("/api/user/routing/library/{id}/install", a.handleUserRoutingLibraryInstall)
 		pr.Get("/api/user/routing", a.handleUserRouting)
 		pr.Put("/api/user/routing/policies/{id}/pref", a.handleUserRoutingPref)
 		pr.Post("/api/user/routing/parse", a.handleAdminRoutingParse)
@@ -367,6 +402,7 @@ func (a *API) Router() http.Handler {
 		ar.Use(a.enforceAPITokenScope)
 		ar.Get("/api/admin/tokens", a.handleAdminListAPITokens)
 		ar.Post("/api/admin/tokens", a.handleAdminCreateAPIToken)
+		ar.Put("/api/admin/tokens/{id}/mcp-scopes", a.handleAdminUpdateMCPTokenScopes)
 		ar.Delete("/api/admin/tokens/{id}", a.handleAdminRevokeAPIToken)
 		ar.Get("/api/admin/mcp/audit-logs", a.handleAdminMCPAuditLogs)
 		ar.Get("/api/admin/onboarding", a.handleAdminOnboarding)
@@ -409,6 +445,8 @@ func (a *API) Router() http.Handler {
 		ar.Post("/api/admin/update/rollback", a.handleUpdateRollback)
 		ar.Post("/api/admin/update/apply", a.handleUpdateApply)
 		ar.Get("/api/admin/help", a.handleAdminHelpDocs)
+		ar.Get("/api/admin/help/{id}/revisions", a.handleAdminHelpRevisions)
+		ar.Get("/api/admin/help/{id}/revisions/{revisionID}", a.handleAdminHelpRevision)
 		ar.Post("/api/admin/help", a.handleAdminCreateHelpDoc)
 		ar.Put("/api/admin/help/{id}", a.handleAdminUpdateHelpDoc)
 		ar.Delete("/api/admin/help/{id}", a.handleAdminDeleteHelpDoc)
@@ -417,6 +455,7 @@ func (a *API) Router() http.Handler {
 		ar.Post("/api/admin/users/{id}/assign-plan", a.handleAdminAssignPlan)
 		ar.Post("/api/admin/users/{id}/reset-node-creds", a.handleAdminResetNodeCreds)
 		ar.Get("/api/admin/packages", a.handleAdminListPackages)
+		ar.Get("/api/admin/package-entitlements", a.handleAdminPackageEntitlements)
 		ar.Post("/api/admin/packages", a.handleAdminCreatePackage)
 		ar.Post("/api/admin/packages/reorder", a.handleAdminReorderPackages)
 		ar.Put("/api/admin/packages/{id}", a.handleAdminUpdatePackage)
@@ -426,6 +465,7 @@ func (a *API) Router() http.Handler {
 		ar.Get("/api/admin/orders", a.handleAdminListOrders)
 		ar.Get("/api/admin/users/{id}/orders", a.handleAdminUserOrders)
 		ar.Get("/api/admin/users/{id}/plans", a.handleAdminUserPlans)
+		ar.Post("/api/admin/users/{id}/plans/{planID}/entitlement", a.handleAdminEditManualEntitlement)
 		ar.Delete("/api/admin/users/{id}/plans/{planID}", a.handleAdminDeleteUserPlan)
 		ar.Post("/api/admin/users/{id}/plans/{planID}/traffic", a.handleAdminAdjustUserPlanTraffic)
 		ar.Put("/api/admin/users/{id}/plan-lines/advance", a.handleAdminSetLineAdvance)
@@ -435,6 +475,15 @@ func (a *API) Router() http.Handler {
 		ar.Get("/api/admin/orders/{id}/refund-preview", a.handleAdminRefundPreview)
 		ar.Post("/api/admin/orders/{id}/refund", a.handleAdminRefundOrder)
 		ar.Delete("/api/admin/orders/{id}", a.handleAdminDeleteOrder)
+		ar.Get("/api/admin/refund-requests", a.handleAdminListRefundRequests)
+		ar.Post("/api/admin/refund-requests/{id}/approve", a.handleAdminApproveRefundRequest)
+		ar.Post("/api/admin/refund-requests/{id}/reject", a.handleAdminRejectRefundRequest)
+		ar.With(a.rejectAPIToken).Get("/api/admin/sidebar-indicators", a.handleAdminSidebarIndicators)
+		ar.Get("/api/admin/tickets", a.handleAdminListTickets)
+		ar.Get("/api/admin/tickets/{id}", a.handleAdminGetTicket)
+		ar.Post("/api/admin/tickets/{id}/reply", a.handleAdminReplyTicket)
+		ar.Put("/api/admin/tickets/{id}/status", a.handleAdminSetTicketStatus)
+		ar.Delete("/api/admin/tickets/{id}", a.handleAdminDeleteTicket)
 
 		// native sing-box (B2): TLS/Reality profiles, inbounds, config preview
 		ar.Post("/api/admin/sb/reality-keypair", a.handleAdminRealityKeypair)
@@ -450,6 +499,7 @@ func (a *API) Router() http.Handler {
 		ar.Post("/api/admin/sb/tls/ech-keygen", a.handleAdminGenerateECHKeypair)
 		ar.Post("/api/admin/sb/tls/reorder", a.handleAdminReorderSbTls)
 		ar.Put("/api/admin/sb/tls/cert/{id}", a.handleAdminSaveCertTls)
+		ar.Put("/api/admin/sb/tls/{id}/name", a.handleAdminRenameSbTls)
 		ar.Put("/api/admin/sb/tls/{id}", a.handleAdminSaveSbTls)
 		ar.Delete("/api/admin/sb/tls/{id}", a.handleAdminDeleteSbTls)
 
@@ -480,6 +530,7 @@ func (a *API) Router() http.Handler {
 		// Before the /{id} routes: chi would otherwise read "reorder" as an id.
 		ar.Post("/api/admin/sb/inbounds/reorder", a.handleAdminReorderSbInbounds)
 		ar.Put("/api/admin/sb/inbounds/{id}", a.handleAdminSaveSbInbound)
+		ar.Put("/api/admin/sb/inbounds/{id}/landing", a.handleAdminAttachSbInboundLanding)
 		ar.Delete("/api/admin/sb/inbounds/{id}", a.handleAdminDeleteSbInbound)
 		ar.Post("/api/admin/sb/inbounds/{id}/ack-upstream", a.handleAdminAckUpstreamBroken)
 		ar.Post("/api/admin/sb/inbounds/{id}/tls-check", a.handleAdminInboundTLSCheck)
@@ -498,7 +549,9 @@ func (a *API) Router() http.Handler {
 		ar.Put("/api/admin/servers/{id}", a.handleAdminUpdateServer)
 		ar.Delete("/api/admin/servers/{id}", a.handleAdminDeleteServer)
 		ar.Post("/api/admin/servers/{id}/test", a.handleAdminTestServer)
+		ar.With(a.rejectAPIToken).Post("/api/admin/servers/{id}/tcp-check", a.handleAdminServerTCPCheck)
 		ar.Post("/api/admin/servers/{id}/rebuild", a.handleAdminRebuildServer)
+		ar.Post("/api/admin/servers/{id}/rebuild/retry", a.handleAdminRetryServerRebuild)
 		// Recover from a legitimately changed host key (reinstalled/replaced node).
 		ar.Post("/api/admin/servers/{id}/clear-host-key", a.handleAdminClearServerHostKey)
 		ar.Post("/api/admin/servers/{id}/dns", a.handleAdminServerCFDNS)
@@ -526,6 +579,9 @@ func (a *API) Router() http.Handler {
 
 		// nodes / groups / sources (Phase 4.5)
 		ar.Get("/api/admin/inbounds", a.handleAdminInbounds)
+		ar.Get("/api/admin/routing/library/submissions", a.handleAdminRoutingLibraryList)
+		ar.Get("/api/admin/routing/library/submissions/{id}", a.handleAdminRoutingLibraryDetail)
+		ar.Post("/api/admin/routing/library/submissions/{id}/review", a.handleAdminRoutingLibraryReview)
 		ar.Get("/api/admin/routing/policies", a.handleAdminRoutingPolicies)
 		ar.Post("/api/admin/routing/policies", a.handleAdminRoutingCreatePolicy)
 		ar.Put("/api/admin/routing/policies/{id}", a.handleAdminRoutingUpdatePolicy)
@@ -563,12 +619,14 @@ func (a *API) Router() http.Handler {
 		ar.Get("/api/admin/users", a.handleAdminListUsers)
 		ar.Post("/api/admin/users", a.handleAdminCreateUser)
 		ar.Put("/api/admin/users/{id}", a.handleAdminUpdateUser)
+		ar.With(a.rejectAPIToken).Get("/api/admin/users/{id}/profile", a.handleAdminGetUserProfile)
 
 		// user groups — who may buy a package (≠ node-groups above)
 		ar.Get("/api/admin/user-groups", a.handleAdminListUserGroups)
 		ar.Post("/api/admin/user-groups", a.handleAdminCreateUserGroup)
 		ar.Put("/api/admin/user-groups/{id}", a.handleAdminUpdateUserGroup)
 		ar.Delete("/api/admin/user-groups/{id}", a.handleAdminDeleteUserGroup)
+		ar.Get("/api/admin/user-groups/{id}/candidates", a.handleAdminUserGroupCandidates)
 		ar.Get("/api/admin/user-groups/{id}/members", a.handleAdminUserGroupMembers)
 		ar.Put("/api/admin/user-groups/{id}/members", a.handleAdminSetUserGroupMembers)
 		ar.Get("/api/admin/stats/overview", a.handleAdminOverview)
@@ -579,6 +637,7 @@ func (a *API) Router() http.Handler {
 		ar.Get("/api/admin/stats/user/{id}/traffic", a.handleAdminUserTraffic)
 		// 用量分析：多选用户 × 任意时间范围 × 套餐维度
 		ar.Get("/api/admin/stats/usage/machine", a.handleAdminMachineUsage)
+		ar.Get("/api/admin/stats/usage/nodes", a.handleAdminLogicalNodeUsage)
 		ar.Get("/api/admin/stats/audience", a.handleAdminAudience)
 		ar.Get("/api/admin/stats/audience/counts", a.handleAdminAudienceCounts)
 		ar.Get("/api/admin/stats/usage", a.handleAdminUsage)
@@ -612,6 +671,8 @@ func (a *API) Router() http.Handler {
 		ar.Get("/api/admin/manual-notifications/{id}", a.handleAdminManualNotificationDetail)
 
 		// Pluggable frontend theme packages (install, trial, activate, rollback, delete)
+		ar.Get("/api/admin/site-layout", a.handleAdminSiteLayout)
+		ar.Put("/api/admin/site-layout", a.handleAdminSiteLayout)
 		ar.Get("/api/admin/themes", a.handleAdminThemesList)
 		ar.Get("/api/admin/themes/catalog", a.handleAdminThemesCatalog)
 		ar.Post("/api/admin/themes/upload", a.handleAdminThemeUpload)

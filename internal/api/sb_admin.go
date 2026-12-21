@@ -470,6 +470,34 @@ func (a *API) handleAdminSaveSbTls(w http.ResponseWriter, r *http.Request) {
 	ok(w, sbTlsAPIView(saved))
 }
 
+func (a *API) handleAdminRenameSbTls(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name string `json:"name"`
+	}
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	d.DisallowUnknownFields()
+	id := atoi(chi.URLParam(r, "id"))
+	if err := d.Decode(&req); err != nil || id <= 0 {
+		fail(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" || len([]rune(req.Name)) > 120 {
+		fail(w, http.StatusBadRequest, "名称须为 1–120 字")
+		return
+	}
+	found, err := a.st.RenameSbTls(id, req.Name)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "更新名称失败")
+		return
+	}
+	if !found {
+		fail(w, http.StatusNotFound, "配置不存在")
+		return
+	}
+	ok(w, J{"id": id})
+}
+
 // handleAdminReorderSbTls persists a new display order for the TLS list.
 // Body: {"ids":[...]} — TLS ids in the desired global order (the page groups by
 // machine but sort_order is global, so the client submits the whole list).
@@ -1561,6 +1589,7 @@ func (a *API) handleAdminListSbInbounds(w http.ResponseWriter, r *http.Request) 
 	for _, n := range list {
 		credentials, accounts := inboundCredentialStats(usersByTag[n.Tag])
 		m := map[string]interface{}{
+			"revision":            n.Revision,
 			"id":                  n.ID,
 			"server_id":           n.ServerID,
 			"type":                n.Type,
@@ -1623,8 +1652,15 @@ func (a *API) handleAdminReorderSbInbounds(w http.ResponseWriter, r *http.Reques
 
 var sbInboundTypes = map[string]bool{"vless": true, "hysteria2": true, "tuic": true, "trojan": true, "vmess": true, "shadowsocks": true, "anytls": true, "hysteria": true, "mixed": true}
 
+func legacyInboundToggle(fields map[string]json.RawMessage) bool {
+	_, enabled := fields["enabled"]
+	return enabled && len(fields) == 1
+}
+
 func (a *API) handleAdminSaveSbInbound(w http.ResponseWriter, r *http.Request) {
 	var n store.SbInbound
+	var revision int64
+	var fields map[string]json.RawMessage
 	// On update, decode onto the stored row. SaveSbInbound writes every column,
 	// including relay_secret — which is json:"-" and therefore CANNOT come from
 	// the client. Decoding into a zero value blanked it on every save, including
@@ -1639,11 +1675,41 @@ func (a *API) handleAdminSaveSbInbound(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		n = *cur
+		revision = cur.Revision
 	}
-	if err := json.NewDecoder(r.Body).Decode(&n); err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&fields); err != nil || fields == nil {
 		fail(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
+	if revision > 0 {
+		if raw, exists := fields["revision"]; exists {
+			var expected int64
+			if json.Unmarshal(raw, &expected) != nil || expected <= 0 {
+				fail(w, http.StatusBadRequest, "入站版本无效，请重新打开编辑")
+				return
+			}
+			if expected != revision {
+				fail(w, http.StatusConflict, "入站配置已更新。草稿未保存，请对照最新配置后再修改。")
+				return
+			}
+		} else if !legacyInboundToggle(fields) && (r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Mode") != "" || r.Header.Get("Sec-Fetch-Site") != "") {
+			// An already-open pre-upgrade browser cannot provide a revision.
+			// Retain the historical contract for external clients without
+			// browser metadata and for the old one-field enable/disable UI.
+			fail(w, http.StatusPreconditionRequired, "请刷新页面并重新打开入站编辑，避免覆盖新配置。")
+			return
+		}
+	}
+	delete(fields, "revision")
+	raw, _ := json.Marshal(fields)
+	if err := json.Unmarshal(raw, &n); err != nil {
+		fail(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if revision == 0 {
+		n.ID = 0
+	} // A create request must never update an existing ID.
+
 	n.Type = strings.TrimSpace(n.Type)
 	n.Tag = strings.TrimSpace(n.Tag)
 	if !sbInboundTypes[n.Type] {
@@ -1755,8 +1821,18 @@ func (a *API) handleAdminSaveSbInbound(w http.ResponseWriter, r *http.Request) {
 			oldUpstream = prev.UpstreamInboundID
 		}
 	}
-	newID, err := a.st.SaveSbInbound(&n)
+	var newID int64
+	var err error
+	if revision > 0 {
+		newID, err = a.st.SaveSbInboundAtRevision(&n, revision)
+	} else {
+		newID, err = a.st.SaveSbInbound(&n)
+	}
 	if err != nil {
+		if errors.Is(err, store.ErrSbInboundRevision) {
+			fail(w, http.StatusConflict, "入站配置已更新。草稿未保存，请对照最新配置后再修改。")
+			return
+		}
 		if failRelayTopology(w, err) {
 			return
 		}
@@ -1772,6 +1848,34 @@ func (a *API) handleAdminSaveSbInbound(w http.ResponseWriter, r *http.Request) {
 	a.sbScheduleServer(append([]int64{n.ServerID}, a.landingServerIDs(n.UpstreamInboundID, oldUpstream)...)...)
 	saved, _ := a.st.GetSbInbound(newID)
 	ok(w, saved)
+}
+
+// PUT /api/admin/sb/inbounds/{id}/landing attaches a reviewed new landing
+// without replacing a different exit configured in the meantime.
+func (a *API) handleAdminAttachSbInboundLanding(w http.ResponseWriter, r *http.Request) {
+	sourceID := atoi(chi.URLParam(r, "id"))
+	var body struct {
+		LandingID int64 `json:"upstream_inbound_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || sourceID <= 0 || body.LandingID <= 0 || body.LandingID == sourceID {
+		fail(w, http.StatusBadRequest, "入口或落地无效")
+		return
+	}
+	if err := a.st.AttachSbInboundLanding(sourceID, body.LandingID); err != nil {
+		if errors.Is(err, store.ErrInboundLandingChanged) {
+			fail(w, http.StatusConflict, "入口或落地配置已改变，请刷新后重试")
+		} else if !failRelayTopology(w, err) {
+			fail(w, http.StatusInternalServerError, "绑定落地失败")
+		}
+		return
+	}
+	in, err := a.st.GetSbInbound(sourceID)
+	if err != nil || in == nil {
+		fail(w, http.StatusInternalServerError, "已保存但无法读取，请刷新确认")
+		return
+	}
+	a.sbScheduleServer(append([]int64{in.ServerID}, a.landingServerIDs(body.LandingID)...)...)
+	ok(w, J{"id": sourceID, "upstream_inbound_id": body.LandingID})
 }
 
 // landingServerIDs maps landing inbound id(s) to the server(s) hosting them, so

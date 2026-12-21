@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -197,6 +198,11 @@ func (a *API) handleAdminUpdatePackage(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
+	// GetPackage loads the row only, not its join-table associations. Omitted
+	// group arrays are ordinary edits; only an explicit array changes bindings.
+	// In particular a missing user_group_ids must not make a restricted offer public.
+	updatePlanGroups := p.GroupIDs != nil && p.Type == "plan"
+	updateUserGroups := p.UserGroupIDs != nil
 	p.NormalizeMonthly()
 	if msg := validatePackage(p); msg != "" {
 		fail(w, http.StatusBadRequest, msg)
@@ -207,16 +213,21 @@ func (a *API) handleAdminUpdatePackage(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "更新商品失败")
 		return
 	}
-	if p.Type == "plan" {
-		_ = a.st.SetPlanGroups(id, p.GroupIDs)
+	if updatePlanGroups {
+		if err := a.st.SetPlanGroups(id, p.GroupIDs); err != nil {
+			fail(w, http.StatusInternalServerError, "商品已保存，但关联的节点组未能更新，请重试")
+			return
+		}
 	}
 	// Must not fail silently — see handleAdminCreatePackage. SetPackageUserGroups
 	// is transactional, so a failure leaves the previous bindings in place (the
 	// safe direction: still restricted); the other package fields are already
 	// saved, so say plainly that only this part didn't stick.
-	if err := a.st.SetPackageUserGroups(id, p.UserGroupIDs); err != nil {
-		fail(w, http.StatusInternalServerError, "商品已保存，但可购买用户组未能更新（仍沿用原设置），请重试")
-		return
+	if updateUserGroups {
+		if err := a.st.SetPackageUserGroups(id, p.UserGroupIDs); err != nil {
+			fail(w, http.StatusInternalServerError, "商品已保存，但可购买用户组未能更新（仍沿用原设置），请重试")
+			return
+		}
 	}
 	updated, _ := a.st.GetPackage(id)
 	if updated != nil {
@@ -342,6 +353,28 @@ func (a *API) handleAdminRecharge(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/admin/orders?q=  — all orders (joined with username), optional search.
 func (a *API) handleAdminListOrders(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	if query.Has("page") {
+		page, limit := atoi(query.Get("page")), atoi(query.Get("page_size"))
+		if page < 1 || page > 100000 || limit < 1 || limit > 100 {
+			fail(w, http.StatusBadRequest, "分页参数不正确")
+			return
+		}
+		status, sort, direction := query.Get("status"), query.Get("sort"), query.Get("direction")
+		if (status != "" && status != "success" && status != "refunded") ||
+			(sort != "" && sort != "created_at" && sort != "price_points") ||
+			(direction != "" && direction != "asc" && direction != "desc") {
+			fail(w, http.StatusBadRequest, "无效的订单状态或排序")
+			return
+		}
+		orders, total, groups, err := a.st.ListOrdersAdminPageFiltered(query.Get("q"), query.Get("group_by"), query.Get("group"), query.Has("group"), status, sort, direction, int(limit), int((page-1)*limit))
+		if err != nil {
+			fail(w, http.StatusInternalServerError, "读取订单失败")
+			return
+		}
+		ok(w, J{"orders": orders, "total": total, "groups": groups})
+		return
+	}
 	orders, err := a.st.ListOrdersAdmin(r.URL.Query().Get("q"), 300)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "读取订单失败")
@@ -353,12 +386,62 @@ func (a *API) handleAdminListOrders(w http.ResponseWriter, r *http.Request) {
 // GET /api/admin/users/{id}/orders — one user's consumption records.
 func (a *API) handleAdminUserOrders(w http.ResponseWriter, r *http.Request) {
 	id := atoi(chi.URLParam(r, "id"))
+	if id <= 0 {
+		fail(w, http.StatusBadRequest, "无效的用户 id")
+		return
+	}
 	orders, err := a.st.ListOrders(id, 200)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "读取订单失败")
 		return
 	}
-	ok(w, orders)
+	entitlements, err := a.st.ListOrderEntitlements(id, orders)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "读取订单关联套餐失败")
+		return
+	}
+	orderIDs := make([]int64, 0, len(orders))
+	for _, order := range orders {
+		orderIDs = append(orderIDs, order.ID)
+	}
+	sources, err := a.st.ListOrderSources(id, orderIDs)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "读取订单来源失败")
+		return
+	}
+	type orderView struct {
+		*store.Order
+		OrderSource          string `json:"order_source"`
+		SourceOperatorID     int64  `json:"source_operator_id,omitempty"`
+		EntitlementStatus    string `json:"entitlement_status"`
+		EntitlementExpiresAt int64  `json:"entitlement_expires_at,omitempty"`
+	}
+	out := make([]orderView, 0, len(orders))
+	for _, order := range orders {
+		source := sources[order.ID]
+		if source.Type == "" {
+			source.Type = "unknown"
+		}
+		v := orderView{Order: order, OrderSource: source.Type, SourceOperatorID: source.OperatorID}
+		switch {
+		case order.Type == "traffic":
+			v.EntitlementStatus = "shared_pool"
+		case order.Type != "plan":
+			v.EntitlementStatus = "unknown"
+		case order.Status == "refunded":
+			v.EntitlementStatus = "refunded"
+		case order.Status == "success":
+			if p, ok := entitlements[order.ID]; ok {
+				v.EntitlementStatus, v.EntitlementExpiresAt = p.Status, p.ExpiresAt
+			} else {
+				v.EntitlementStatus = "unknown"
+			}
+		default:
+			v.EntitlementStatus = "unknown"
+		}
+		out = append(out, v)
+	}
+	ok(w, out)
 }
 
 // GET /api/admin/users/{id}/plans — one user's independently-metered buckets.
@@ -370,7 +453,45 @@ func (a *API) handleAdminUserPlans(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pkgNames, _ := a.st.PackageNames()
-	ok(w, buildPlanViews(buckets, pkgNames))
+	views := buildPlanViews(buckets, pkgNames)
+	now := time.Now().Unix()
+	manual := make(map[int64]bool)
+	for _, bucket := range buckets {
+		if bucket.IsEditableManualEntitlement(now) {
+			manual[bucket.ID] = true
+		}
+	}
+	orderIDs := make([]int64, 0, len(views))
+	for _, p := range views {
+		if p.OrderID > 0 {
+			orderIDs = append(orderIDs, p.OrderID)
+		}
+	}
+	sources, err := a.st.ListOrderSources(id, orderIDs)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "读取套餐来源失败")
+		return
+	}
+	type adminPlanView struct {
+		planView
+		OrderSource      string `json:"order_source,omitempty"`
+		SourceOperatorID int64  `json:"source_operator_id,omitempty"`
+	}
+	out := make([]adminPlanView, 0, len(views))
+	for _, p := range views {
+		p.ManualEditable = manual[p.ID]
+		v := adminPlanView{planView: p}
+		// Free allowance and the shared pool have no single purchase source.
+		if p.Kind == "plan" {
+			source := sources[p.OrderID]
+			v.OrderSource, v.SourceOperatorID = source.Type, source.OperatorID
+			if v.OrderSource == "" {
+				v.OrderSource = "unknown"
+			}
+		}
+		out = append(out, v)
+	}
+	ok(w, out)
 }
 
 // DELETE /api/admin/users/{id}/plans/{planID} — revoke one of a user's份.

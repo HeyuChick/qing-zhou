@@ -89,6 +89,72 @@ func (s *Store) migrations() []migration {
 )`)
 			return err
 		}},
+		{23, "tickets", func(tx *sql.Tx) error {
+			_, err := tx.Exec(ticketsSchema)
+			return err
+		}},
+		{24, "refund_requests", func(tx *sql.Tx) error {
+			_, err := tx.Exec(refundRequestsSchema)
+			return err
+		}},
+		{25, "in_app_notifications_and_prefs", func(tx *sql.Tx) error {
+			_, err := tx.Exec(inAppNotificationsSchema)
+			return err
+		}},
+		{26, "help_chapters_and_revisions", func(tx *sql.Tx) error {
+			if err := execLegacyStatement(tx, `ALTER TABLE help_docs ADD COLUMN category TEXT NOT NULL DEFAULT ''`); err != nil {
+				return err
+			}
+			_, err := tx.Exec(helpRevisionSchema)
+			return err
+		}},
+		{27, "manual_entitlement_audit", func(tx *sql.Tx) error {
+			_, err := tx.Exec(manualEntitlementSchema)
+			return err
+		}},
+		{28, "manual_notification_schedule", func(tx *sql.Tx) error {
+			if err := execLegacyStatement(tx, `ALTER TABLE manual_notifications ADD COLUMN scheduled_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+				return err
+			}
+			_, err := tx.Exec(manualNotificationScheduleIndex)
+			return err
+		}},
+		{29, "sb_inbound_revision", func(tx *sql.Tx) error {
+			if err := execLegacyStatement(tx, `ALTER TABLE sb_inbounds ADD COLUMN revision INTEGER NOT NULL DEFAULT 1`); err != nil {
+				return err
+			}
+			_, err := tx.Exec(`
+CREATE TRIGGER IF NOT EXISTS sb_inbound_revision_after_update
+AFTER UPDATE ON sb_inbounds FOR EACH ROW
+WHEN NEW.revision = OLD.revision
+BEGIN
+  UPDATE sb_inbounds SET revision = OLD.revision + 1 WHERE id = OLD.id;
+END;`)
+			return err
+		}},
+		{30, "private_user_profile", func(tx *sql.Tx) error {
+			for _, col := range []string{"nickname", "contact_qq", "contact_wechat", "contact_telegram"} {
+				if err := execLegacyStatement(tx, "ALTER TABLE users ADD COLUMN "+col+" TEXT NOT NULL DEFAULT ''"); err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
+		{31, "oauth_binding_revision", func(tx *sql.Tx) error {
+			for _, statement := range []string{
+				"ALTER TABLE users ADD COLUMN oauth_bind_revision INTEGER NOT NULL DEFAULT 0",
+				"ALTER TABLE oauth_states ADD COLUMN bind_revision INTEGER NOT NULL DEFAULT 0",
+			} {
+				if err := execLegacyStatement(tx, statement); err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
+		{32, "routing_policy_creator", func(tx *sql.Tx) error {
+			return execLegacyStatement(tx, `ALTER TABLE routing_policies ADD COLUMN creator_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL`)
+		}},
+		{33, "shared_user_routing_library", migrateSharedRoutingLibrary},
 	}
 }
 

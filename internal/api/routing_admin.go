@@ -41,7 +41,37 @@ func (a *API) handleAdminRoutingPolicies(w http.ResponseWriter, r *http.Request)
 		writeRoutingErr(w, err)
 		return
 	}
-	ok(w, J{"version": version, "overlay_enabled": overlay, "items": items, "stats": stats})
+	counts, countErr := a.st.RoutingAdoptionCounts(r.Context(), overlay)
+	authors, err := a.st.AdminRoutingPolicyCreators(r.Context())
+	if err != nil {
+		writeRoutingErr(w, err)
+		return
+	}
+	type adminPolicy struct {
+		store.RoutingPolicyView
+		CreatorName string `json:"creator_name"`
+	}
+	display := make([]adminPolicy, 0, len(items))
+	for _, item := range items {
+		author := authors[item.ID]
+		if author == "" {
+			author = "未记录"
+		}
+		display = append(display, adminPolicy{RoutingPolicyView: item, CreatorName: author})
+	}
+	result := J{"version": version, "overlay_enabled": overlay, "items": display, "stats": stats}
+	if countErr == nil {
+		visibleCounts := make(map[int64]int64, len(items))
+		for _, item := range items {
+			if !overlay || !item.Enabled {
+				visibleCounts[item.ID] = 0
+			} else if n, present := counts[item.ID]; present {
+				visibleCounts[item.ID] = n
+			}
+		}
+		result["effective_enabled_counts"] = visibleCounts
+	}
+	ok(w, result)
 }
 
 func (a *API) handleAdminRoutingCreatePolicy(w http.ResponseWriter, r *http.Request) {
@@ -50,6 +80,7 @@ func (a *API) handleAdminRoutingCreatePolicy(w http.ResponseWriter, r *http.Requ
 		fail(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
+	in.CreatorUserID, _ = r.Context().Value(ctxUserID).(int64)
 	id, version, err := a.st.CreateRoutingPolicy(in)
 	if err != nil {
 		writeRoutingErr(w, err)
@@ -193,6 +224,7 @@ func (a *API) handleAdminRoutingEnablePreset(w http.ResponseWriter, r *http.Requ
 		fail(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
+	in.CreatorUserID, _ = r.Context().Value(ctxUserID).(int64)
 	id, version, err := a.st.EnableRoutingPreset(key, in)
 	if err != nil {
 		writeRoutingErr(w, err)

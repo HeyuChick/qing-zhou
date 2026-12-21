@@ -107,12 +107,15 @@ func (a *API) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	homeURL, _ := a.st.GetSetting("homepage_url")
 	homeHealth, _ := a.st.GetSettingBool("homepage_machine_health")
+	homeNetMon, _ := a.st.GetSettingBool("homepage_network_monitor")
+	homeServerCards, _ := a.st.GetSettingBool("homepage_server_cards")
 	helpMode, _ := a.st.GetSetting("help_docs_mode")
 	if helpMode != "external" {
 		helpMode = "builtin"
 	}
 	helpURL, _ := a.st.GetSetting("help_docs_url")
 	brandIcon, _ := a.st.GetSetting(brandIconSetting)
+	layout, _ := a.readSiteLayout()
 	ok(w, J{
 		"oauth2_enabled":        oauth.Enabled,
 		"oauth2_name":           oauth.Name,
@@ -126,20 +129,26 @@ func (a *API) handleConfig(w http.ResponseWriter, r *http.Request) {
 		"email_enabled": a.mailerConfigured(),
 		// Same non-secret as email_enabled: anyone can observe it by talking
 		// to the bot. The account page uses it to hide a dead bind card.
-		"telegram_enabled":        a.telegramConfigured(),
-		"points_per_cny":          rate,
-		"site_name":               siteName,
-		"site_description":        siteDesc,
-		"homepage_mode":           homeMode,
-		"homepage_url":            homeURL,
-		"homepage_machine_health": homeHealth,
-		"help_docs_mode":          helpMode,
-		"help_docs_url":           helpURL,
-		"brand_icon_data_uri":     brandIcon,
-		"app_version":             version.Current(),
+		"telegram_enabled":         a.telegramConfigured(),
+		"points_per_cny":           rate,
+		"site_name":                siteName,
+		"site_description":         siteDesc,
+		"homepage_mode":            homeMode,
+		"homepage_url":             homeURL,
+		"homepage_machine_health":  homeHealth,
+		"homepage_network_monitor": homeNetMon,
+		"homepage_server_cards":    homeServerCards,
+		"help_docs_mode":           helpMode,
+		"help_docs_url":            helpURL,
+		"brand_icon_data_uri":      brandIcon,
+		"app_version":              version.Current(),
 		// Additive capability map. Missing on older panels means unsupported.
 		// apiContract stays 1; themes probe this instead of a contract bump.
-		"capabilities": themes.PanelCapabilities,
+		"sidebar_show_unread":  a.sidebarIndicatorEnabled("sidebar_show_unread"),
+		"sidebar_show_tickets": a.sidebarIndicatorEnabled("sidebar_show_tickets"),
+		"sidebar_show_updates": a.sidebarIndicatorEnabled("sidebar_show_updates"),
+		"site_layout":          layout.Current,
+		"capabilities":         themes.PanelCapabilities,
 	})
 }
 
@@ -298,6 +307,7 @@ func userView(u *store.User) J {
 	return J{
 		"id":                    u.ID,
 		"username":              u.Username,
+		"nickname":              u.Nickname,
 		"email":                 email,
 		"email_verified":        u.EmailVerified,
 		"email_gate_exempt":     u.EmailGateExempt,

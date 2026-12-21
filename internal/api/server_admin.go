@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -72,7 +73,8 @@ func (a *API) handleAdminListServers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleAdminCreateServer(w http.ResponseWriter, r *http.Request) {
-	var sv store.Server
+	// Preserve the legacy default only when enabled is omitted.
+	sv := store.Server{Enabled: true}
 	if err := json.NewDecoder(r.Body).Decode(&sv); err != nil {
 		fail(w, http.StatusBadRequest, "请求格式错误")
 		return
@@ -97,7 +99,6 @@ func (a *API) handleAdminCreateServer(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	sv.Enabled = true
 	sv.Status = "unknown"
 	id, err := a.st.CreateServer(sv)
 	if err != nil {
@@ -422,4 +423,39 @@ func (a *API) handleAdminRebuildServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ok(w, J{"message": "已重建"})
+}
+
+// Retry only the persisted desired config for this server. No config from a
+// stale browser tab is accepted or replayed.
+func (a *API) handleAdminRetryServerRebuild(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if err != nil || id < 0 {
+		fail(w, http.StatusBadRequest, "无效的服务器 ID")
+		return
+	}
+	if a.sbctl == nil {
+		fail(w, http.StatusServiceUnavailable, "sing-box 控制器未初始化")
+		return
+	}
+	if id != store.LocalNodeID {
+		sv, err := a.st.GetServer(id)
+		if err != nil {
+			fail(w, http.StatusInternalServerError, "读取服务器失败")
+			return
+		}
+		if sv == nil {
+			fail(w, http.StatusNotFound, "服务器不存在")
+			return
+		}
+		if !sv.Enabled {
+			fail(w, http.StatusConflict, "请先启用这台服务器再重试。")
+			return
+		}
+	}
+	ticket, err := a.sbctl.ScheduleSingleServerRetry(id)
+	if err != nil {
+		fail(w, http.StatusConflict, err.Error())
+		return
+	}
+	ok(w, J{"queued": id, "ticket": ticket})
 }

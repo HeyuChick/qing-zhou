@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,8 +14,8 @@ import (
 
 	"qingzhou/internal/idgen"
 	"qingzhou/internal/intervalcfg"
+	"qingzhou/internal/probeversion"
 	"qingzhou/internal/store"
-	"qingzhou/internal/version"
 )
 
 // ---- Agent report (public, token-authenticated) ----
@@ -327,15 +328,14 @@ func (a *API) handleMonitorServers(w http.ResponseWriter, r *http.Request) {
 		if sv.ProbeEnabled {
 			m = latest[sv.ID]
 		}
-		probeVersion := ""
-		if m != nil {
-			probeVersion = m.ProbeVersion
+		probeVersion, probeTarget := "", ""
+		if sv.ID != store.LocalNodeID {
+			probeTarget = probeversion.Current
+			if m != nil {
+				probeVersion = m.ProbeVersion
+			}
 		}
-		if sv.ID == store.LocalNodeID {
-			probeVersion = version.Current()
-		}
-		probeOutdated := sv.ID != store.LocalNodeID && sv.ProbeEnabled && m != nil &&
-			(probeVersion == "" || (!version.IsDev() && version.Compare(probeVersion, version.Current()) < 0))
+		probeOutdated := sv.ProbeEnabled && probeversion.Outdated(probeVersion)
 		probeJob := probeJobs[sv.ID]
 		var dl *int
 		if sv.ExpiryDate > 0 {
@@ -354,7 +354,7 @@ func (a *API) handleMonitorServers(w http.ResponseWriter, r *http.Request) {
 			ProbeEnabled:          sv.ProbeEnabled,
 			ProbeToken:            sv.ProbeToken,
 			ProbeVersion:          probeVersion,
-			ProbeTarget:           version.Current(),
+			ProbeTarget:           probeTarget,
 			ProbeOutdated:         probeOutdated,
 			ProbeUpgrading:        probeJob.Running,
 			ProbeUpgradeError:     probeJob.Error,
@@ -441,7 +441,18 @@ func (a *API) handleServerMetrics(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) handleMonitorAlerts(w http.ResponseWriter, r *http.Request) {
 	unreadOnly := r.URL.Query().Get("unread") == "1"
-	alerts, err := a.st.ListAlerts(unreadOnly)
+	var alerts []*store.ServerAlert
+	var err error
+	if value := r.URL.Query().Get("history_page"); value != "" {
+		page, parseErr := strconv.Atoi(value)
+		if parseErr != nil || page < 0 || page > 1_000_000 || unreadOnly {
+			fail(w, http.StatusBadRequest, "告警记录页码无效")
+			return
+		}
+		alerts, err = a.st.ListAlertHistoryPage(page)
+	} else {
+		alerts, err = a.st.ListAlerts(unreadOnly)
+	}
 	if err != nil {
 		fail(w, 500, "查询告警失败")
 		return
@@ -512,6 +523,7 @@ func (a *API) handleMonitorPublicHeatmap(w http.ResponseWriter, r *http.Request)
 // handleMonitorPublicSparklines returns downsampled recent CPU / network history
 // per probe-enabled server for the public dashboard's mini charts. No auth.
 func (a *API) handleMonitorPublicSparklines(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	rangeStr := r.URL.Query().Get("range")
 	var dur time.Duration
 	switch rangeStr {
@@ -541,8 +553,8 @@ func (a *API) handleMonitorPublicSparklines(w http.ResponseWriter, r *http.Reque
 	type spark struct {
 		Name string    `json:"name"`
 		CPU  []float64 `json:"cpu"`
-		Up   []int64   `json:"net_up"`
-		Down []int64   `json:"net_down"`
+		Up   []int64   `json:"net_up,omitempty"`
+		Down []int64   `json:"net_down,omitempty"`
 	}
 	var rows []spark
 	for _, sv := range servers {
@@ -552,12 +564,12 @@ func (a *API) handleMonitorPublicSparklines(w http.ResponseWriter, r *http.Reque
 			continue
 		}
 		idx[sv.ID] = len(rows)
-		rows = append(rows, spark{
-			Name: sv.Name,
-			CPU:  make([]float64, points),
-			Up:   make([]int64, points),
-			Down: make([]int64, points),
-		})
+		row := spark{Name: sv.Name, CPU: make([]float64, points)}
+		if sv.PublicShowTraffic {
+			row.Up = make([]int64, points)
+			row.Down = make([]int64, points)
+		}
+		rows = append(rows, row)
 	}
 
 	metrics, err := a.st.ListAllMetricsSince(startTs)
@@ -572,8 +584,10 @@ func (a *API) handleMonitorPublicSparklines(w http.ResponseWriter, r *http.Reque
 	cnt := make([][]int, len(rows))
 	for i := range rows {
 		cpuSum[i] = make([]float64, points)
-		upSum[i] = make([]int64, points)
-		downSum[i] = make([]int64, points)
+		if rows[i].Up != nil {
+			upSum[i] = make([]int64, points)
+			downSum[i] = make([]int64, points)
+		}
 		cnt[i] = make([]int, points)
 	}
 	for _, m := range metrics {
@@ -588,16 +602,20 @@ func (a *API) handleMonitorPublicSparklines(w http.ResponseWriter, r *http.Reque
 			b = points - 1
 		}
 		cpuSum[ri][b] += m.CPUPercent
-		upSum[ri][b] += m.NetTx
-		downSum[ri][b] += m.NetRx
+		if rows[ri].Up != nil {
+			upSum[ri][b] += m.NetTx
+			downSum[ri][b] += m.NetRx
+		}
 		cnt[ri][b]++
 	}
 	for i := range rows {
 		for b := 0; b < points; b++ {
 			if c := cnt[i][b]; c > 0 {
 				rows[i].CPU[b] = cpuSum[i][b] / float64(c)
-				rows[i].Up[b] = upSum[i][b] / int64(c)
-				rows[i].Down[b] = downSum[i][b] / int64(c)
+				if rows[i].Up != nil {
+					rows[i].Up[b] = upSum[i][b] / int64(c)
+					rows[i].Down[b] = downSum[i][b] / int64(c)
+				}
 			}
 		}
 	}
@@ -1043,6 +1061,7 @@ func (a *API) handleCalibrateServerTraffic(w http.ResponseWriter, r *http.Reques
 // public monitoring dashboard. No authentication required; sensitive fields
 // (SSH keys, probe tokens, host IPs) are excluded.
 func (a *API) handleMonitorPublic(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	latestAll, _ := a.st.GetLatestMetricsForAll()
 	servers, err := a.serversWithLocal(latestAll)
 	if err != nil {
@@ -1061,8 +1080,8 @@ func (a *API) handleMonitorPublic(w http.ResponseWriter, r *http.Request) {
 		SwapTotal      int64   `json:"swap_total"`
 		DiskUsed       int64   `json:"disk_used"`
 		DiskTotal      int64   `json:"disk_total"`
-		NetUp          int64   `json:"net_up"`
-		NetDown        int64   `json:"net_down"`
+		NetUp          *int64  `json:"net_up,omitempty"`
+		NetDown        *int64  `json:"net_down,omitempty"`
 		Load1          float64 `json:"load1"`
 		Load5          float64 `json:"load5"`
 		Load15         float64 `json:"load15"`
@@ -1090,10 +1109,12 @@ func (a *API) handleMonitorPublic(w http.ResponseWriter, r *http.Request) {
 		Provider string      `json:"provider"`
 		Spec     string      `json:"spec"`
 		DaysLeft *int        `json:"days_left"`
+		Expired  *bool       `json:"expired,omitempty"`
 		Metrics  *pubMetrics `json:"metrics"`
 		Price    *float64    `json:"price,omitempty"`
 		Traffic  *pubTraffic `json:"traffic,omitempty"`
 		LastSeen int64       `json:"last_seen"`
+		CPUTrend []*float64  `json:"cpu_trend,omitempty"`
 	}
 	cycles := make(map[int64]store.TrafficCycleQuery)
 	for _, sv := range servers {
@@ -1110,6 +1131,17 @@ func (a *API) handleMonitorPublic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var cpuTrend map[int64][]*float64
+	if on, _ := a.st.GetSettingBool("homepage_server_cards"); on {
+		for _, sv := range servers {
+			if sv.ProbeEnabled && sv.PublicVisible {
+				// A trace is optional; keep current status and counters working
+				// even if historical sampling cannot be read.
+				cpuTrend, _ = a.st.RecentCPUTrend(now.Unix())
+				break
+			}
+		}
+	}
 	latest := latestAll // already fetched above; one query, and this endpoint is unauthenticated/spammable
 	var out []pubServer
 	for _, sv := range servers {
@@ -1134,8 +1166,6 @@ func (a *API) handleMonitorPublic(w http.ResponseWriter, r *http.Request) {
 				SwapTotal:      m.SwapTotal,
 				DiskUsed:       m.DiskUsed,
 				DiskTotal:      m.DiskTotal,
-				NetUp:          m.NetTx,
-				NetDown:        m.NetRx,
 				Load1:          m.Load1,
 				Load5:          m.Load5,
 				Load15:         m.Load15,
@@ -1145,14 +1175,21 @@ func (a *API) handleMonitorPublic(w http.ResponseWriter, r *http.Request) {
 				Platform:       m.Platform,
 				Arch:           m.Arch,
 			}
+			if sv.PublicShowTraffic {
+				pm.NetUp, pm.NetDown = &m.NetTx, &m.NetRx
+			}
 		}
 		var dl *int
+		var expired *bool
 		if sv.ExpiryDate > 0 {
-			d := int(time.Unix(sv.ExpiryDate, 0).Sub(now).Hours() / 24)
-			if d < 0 {
-				d = 0
+			remaining := sv.ExpiryDate - now.Unix()
+			past := remaining <= 0
+			days := 0
+			if !past {
+				const secondsPerDay = 24 * 60 * 60
+				days = int((remaining-1)/secondsPerDay + 1)
 			}
-			dl = &d
+			dl, expired = &days, &past
 		}
 		var price *float64
 		if sv.PublicShowPrice {
@@ -1177,10 +1214,12 @@ func (a *API) handleMonitorPublic(w http.ResponseWriter, r *http.Request) {
 			Provider: sv.Provider,
 			Spec:     sv.Spec,
 			DaysLeft: dl,
+			Expired:  expired,
 			Metrics:  pm,
 			Price:    price,
 			Traffic:  traffic,
 			LastSeen: sv.LastSeen,
+			CPUTrend: cpuTrend[sv.ID],
 		})
 	}
 	if out == nil {

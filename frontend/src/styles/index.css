@@ -1,0 +1,222 @@
+@import "tailwindcss";
+@import "./prototype.css";
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+:root {
+  --destructive: #b93842;
+  --destructive-foreground: #ffffff;
+  --status-ok: #17805d;
+  --status-warn: #9a611c;
+  --status-danger: #b93842;
+  --radius: 0.5rem;
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+  html, body {
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: clip;
+  }
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 防止窄屏下 stats83 按钮长文案撑爆视口 */
+.stats83 > button {
+  white-space: normal;
+  min-width: 0;
+  padding-inline: 6px;
+  text-align: center;
+  line-height: 1.25;
+}
+.stats83 > button span {
+  overflow-wrap: anywhere;
+}
+.frame, .workspace, .content, .pagein {
+  min-width: 0;
+  max-width: 100%;
+}
+@media (width <= 700px) {
+  .qz88-user-foot {
+    flex-wrap: wrap;
+  }
+}
+
+/* Override mobile-rail sheet text color cleanly on neutral theme */
+.rail a,
+.rail button,
+.mobile-rail a,
+.mobile-rail button {
+  color: inherit;
+  text-decoration: none;
+}
+
+.rail a[aria-current="page"],
+.mobile-rail a[aria-current="page"] {
+  background: color-mix(in srgb, var(--nav-ink) 13%, var(--nav));
+  color: var(--nav-ink);
+  font-weight: 600;
+}
+
+:root[data-theme="neutral"]:not([data-colorway]) .rail a[aria-current="page"],
+:root[data-theme="neutral"]:not([data-colorway]) .mobile-rail a[aria-current="page"] {
+  background: #e3e3e1;
+  color: #202020;
+}
+
+:root[data-theme="neutral"]:not([data-colorway]) .rail a:hover,
+:root[data-theme="neutral"]:not([data-colorway]) .mobile-rail a:hover {
+  background: #e6e6e4;
+  color: #363636;
+}
+
+:root:is([data-theme="clear-light"]:not([data-colorway]), [data-colorway="clear-light"]) :is(.rail, .mobile-rail) a[aria-current="page"] {
+  color: #214975;
+  background: #d5e2f1;
+  font-weight: 650;
+}
+
+/* 通用拓扑光点动画（严格尊重 prefers-reduced-motion） */
+@keyframes qz-flow-dot {
+  0% { offset-distance: 0%; opacity: 0; }
+  12% { opacity: 1; }
+  88% { opacity: 1; }
+  100% { offset-distance: 100%; opacity: 0; }
+}
+
+.qz-flow-pulse {
+  animation: qz-flow-dot 2.4s cubic-bezier(0.35, 0.05, 0.35, 1) infinite;
+}
+
+/* Markdown 正文基础排版 */
+.md-body h1, .md-body h2, .md-body h3 {
+  font-weight: 650;
+  margin-top: 0.75em;
+  margin-bottom: 0.35em;
+}
+.md-body p { margin-block: 0.4em; line-height: 1.65; }
+.md-body ul, .md-body ol { padding-left: 1.4em; margin-block: 0.4em; }
+.md-body ul { list-style: disc; }
+.md-body ol { list-style: decimal; }
+.md-body code.md-code {
+  background: var(--muted);
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.9em;
+}
+.md-body pre.md-pre {
+  background: var(--muted);
+  padding: 10px 12px;
+  border-radius: 6px;
+  overflow-x: auto;
+  font-size: 12px;
+  line-height: 1.5;
+  margin-block: 0.5em;
+}
+.md-body blockquote {
+  border-left: 3px solid var(--border);
+  padding-left: 10px;
+  color: var(--muted-foreground);
+  margin-block: 0.5em;
+}
+.md-body a { color: var(--primary); text-decoration: underline; text-underline-offset: 2px; }
+.md-body .md-table-wrap { overflow-x: auto; margin-block: 0.5em; }
+.md-body table.md-table { border-collapse: collapse; width: 100%; font-size: 12px; }
+.md-body table.md-table th, .md-body table.md-table td {
+  border: 1px solid var(--border);
+  padding: 5px 8px;
+  text-align: left;
+}
+.md-body table.md-table th { background: var(--muted); }
+
+/* V8.8.1 商品页：内容宽度决定列数，同屏最多三列，不把四张价格卡挤在一起。 */
+.g87-cards.qz055-product-cards { grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 768px) {
+  .g87-cards.qz055-product-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (min-width: 1152px) {
+  .g87-cards.qz055-product-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+.topbar.qz055-topbar { padding-block: 5px; }
+
+/* Keep narrow views usable independently of the site layout selection. */
+.frame[data-custom-width=wide] .content { max-width: none; }
+.qzpublic[data-custom-width=wide] .qzpublic-shell { max-width: min(100%, 1440px); }
+.frame[data-custom-density=spacious] .content { padding-top: 30px; }
+.frame[data-custom-cards=single] .qz055-product-cards { grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 768px) {
+  .frame[data-custom-cards=double] .qz055-product-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (min-width: 1152px) {
+  .frame[data-custom-cards=triple] :is(.tiles,.grid2,.user-tiles82,.qzmon-cards,.qz055-product-cards),
+  .qzpublic[data-custom-cards=triple] :is(.qzpublic-steps,.qzpublic-machines ul) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+/* Filter widths follow the available row, including when custom dates are active. */
+.ops88-filters .ops88-field { min-inline-size: 0; }
+.ops88-filters .ops88-date input { padding-inline: 8px; }
+.ops88-filters .ops88-keyword { flex-grow: 1; }
+@media (max-width: 620px) {
+  .ops88-filters .ops88-keyword { flex-basis: calc(100% - 76px); }
+}
+
+/* V8.8.1 storefront: a selected term has one price and a single checkout action. */
+.tiles.products.qz-shop-cards { display: grid; grid-template-columns: minmax(0, 1fr); align-items: stretch; gap: 12px; }
+@media (min-width: 768px) { .tiles.products.qz-shop-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 1240px) { .tiles.products.qz-shop-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.qz-shop-product { display: flex; flex-direction: column; min-width: 0; padding: 12px; }
+.qz-shop-product .qz-shop-intro { min-height: 118px; }
+.qz-shop-product .terms82 { grid-template-columns: repeat(auto-fit, minmax(min(76px, 100%), 1fr)); }
+
+/* Native keyboard behavior without a browser marker. Only one library icon is shown. */
+summary[data-slot="disclosure-summary"] { display: flex; list-style: none; }
+summary[data-slot="disclosure-summary"]::marker { content: ""; }
+summary[data-slot="disclosure-summary"]::-webkit-details-marker { display: none; }
+details:not([open]) > summary[data-slot="disclosure-summary"] > [data-slot="disclosure-collapse"],
+details[open] > summary[data-slot="disclosure-summary"] > [data-slot="disclosure-expand"] { display: none; }

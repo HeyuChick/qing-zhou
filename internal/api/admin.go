@@ -107,6 +107,7 @@ func (a *API) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "读取配置失败")
 		return
 	}
+	delete(all, siteLayoutKey) // managed via /api/admin/site-layout
 	// Surface the effective value when an env var overrides the DB setting, so
 	// env-configured sing-box / SMTP shows up in the panel instead of looking empty.
 	var envKeys []string
@@ -177,6 +178,12 @@ func (a *API) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	if err := validateBrandIconSetting(in); err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	for _, key := range sidebarSettingKeys {
+		if value, submitted := in[key]; submitted && value != "true" && value != "false" {
+			fail(w, http.StatusBadRequest, "侧栏提醒设置只能启用或停用")
+			return
+		}
 	}
 	if err := a.validateHelpDocsSettings(in); err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
@@ -421,5 +428,6 @@ func (a *API) handleGetDefaultTemplates(w http.ResponseWriter, r *http.Request) 
 		"clash":    subconv.DefaultClashTemplate,
 		"singbox":  subconv.DefaultSingboxTemplate,
 		"telegram": defaultTGTemplateViews(),
+		"email":    defaultEmailTemplates(),
 	})
 }

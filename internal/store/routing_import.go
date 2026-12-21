@@ -15,6 +15,7 @@ import (
 
 // RoutingImport is a confirmed preview ready to store.
 type RoutingImport struct {
+	CreatorUserID   int64 // admin actor only; not content-supplied
 	Version         int64
 	Name            string
 	Description     string
@@ -73,7 +74,7 @@ func (s *Store) ImportRoutingRule(in RoutingImport) (int64, int64, error) {
 			return err
 		}
 		policyID, err := insertPolicy(tx, setID, RoutingWrite{
-			Name: in.Name, Action: in.Action, UserControl: in.UserControl,
+			CreatorUserID: in.CreatorUserID, Name: in.Name, Action: in.Action, UserControl: in.UserControl,
 			UserCanToggle: in.UserCanToggle, DefaultOn: in.DefaultOn, Enabled: in.Enabled,
 		}, "")
 		if err != nil {
@@ -234,7 +235,7 @@ func (s *Store) RoutingRuleEntries(setID int64, offset, limit int, q string) (Us
 func pageSamples(doc routing.Document, offset, limit int, q string) UserEntries {
 	out := UserEntries{Items: []routing.Sample{}}
 	q = strings.ToLower(strings.TrimSpace(q))
-	all := routing.Flatten(doc)
+	all := routing.AdminEntrySamples(doc)
 	filtered := make([]routing.Sample, 0, len(all))
 	for _, item := range all {
 		if q == "" || strings.Contains(strings.ToLower(item.Value), q) || strings.Contains(item.Type, q) {
