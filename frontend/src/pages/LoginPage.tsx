@@ -137,13 +137,12 @@ export function LoginPage() {
     <div className="flex min-h-dvh items-center justify-center bg-background p-6">
       <div className="w-full max-w-md rounded-2xl border border-border bg-card p-7 shadow-lg">
         <div className="mb-6 flex items-center justify-center gap-3">
-          <div className="grid size-11 shrink-0 place-items-center overflow-hidden rounded-xl border border-border bg-muted/50">
-            {config.brand_icon_data_uri ? (
-              <img src={config.brand_icon_data_uri} alt={siteName} className="h-full w-full object-contain" />
-            ) : (
-              <BrandMark name={siteName} size={42} className="border-0 bg-transparent text-foreground" />
-            )}
-          </div>
+          <BrandMark
+            iconUri={config.brand_icon_data_uri}
+            name={siteName}
+            size={46}
+            className="border-0 bg-transparent drop-shadow-sm"
+          />
           <div className="min-w-0">
             <h1 className="truncate text-lg font-bold tracking-tight text-foreground">{siteName}</h1>
             <p className="text-xs text-muted-foreground">安全连接，从这里开始</p>

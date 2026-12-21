@@ -318,21 +318,18 @@ export function WorkspaceShell({ mode, children }: WorkspaceShellProps) {
         ))}
       </svg>
       <div className="relative flex items-center gap-2">
-        <div className="brand-mark grid size-8 shrink-0 place-items-center rounded-lg overflow-hidden">
-          {config.brand_icon_data_uri ? (
-            <img
-              src={config.brand_icon_data_uri}
-              alt={config.site_name}
-              className="h-full w-full object-contain"
-            />
-          ) : (
-            <BrandMark name={config.site_name} size={32} className="border-0 bg-transparent text-current" />
-          )}
+        <div className="brand-mark grid size-8 shrink-0 place-items-center overflow-hidden rounded-lg bg-transparent">
+          <BrandMark
+            iconUri={config.brand_icon_data_uri}
+            name={config.site_name || '黑羽短腿机场'}
+            size={32}
+            className="border-0 bg-transparent"
+          />
         </div>
         <div className="min-w-0 font-semibold leading-tight">
           <span className="block truncate text-sm">{config.site_name || '黑羽短腿机场'}</span>
-          <small className="rail-meta block text-[10px] font-normal tracking-widest">
-            QINGZHOU
+          <small className="rail-meta block text-[10px] font-normal tracking-wide">
+            服务控制台
           </small>
         </div>
       </div>
