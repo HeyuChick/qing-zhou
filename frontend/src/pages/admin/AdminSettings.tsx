@@ -89,6 +89,19 @@ const TOKEN_PRESETS = [
   { label: '日常运维', scopes: TOKEN_SCOPES.slice(0, 4) },
   { label: '全量运维', scopes: TOKEN_SCOPES.slice(0, 5) },
 ]
+const auditPageSize = 20
+interface McpAuditRow {
+  id: number
+  tool_name: string
+  status?: string
+  created_at: number
+  token_id?: number
+  token_name?: string
+  duration_ms?: number
+  args_summary?: string
+  error_msg?: string
+}
+
 interface BackupRecoveryInfo {
   enabled: boolean
   format: string
@@ -134,17 +147,38 @@ export function AdminSettings() {
   const [tokenBusy, setTokenBusy] = useState(false)
   const [editMcp, setEditMcp] = useState<{ id: number; name: string; scopes: string[]; expected: string[] } | null>(null)
   const [revokeToken, setRevokeToken] = useState<{ id: number; name: string } | null>(null)
-  const [auditItems, setAuditItems] = useState<Array<{ id: number; tool_name: string; status?: string; created_at: number }>>([])
+  const [auditItems, setAuditItems] = useState<McpAuditRow[]>([])
+  const [auditTotal, setAuditTotal] = useState(0)
+  const [auditPage, setAuditPage] = useState(0)
+  const [auditRefresh, setAuditRefresh] = useState(0)
+  const [auditLoading, setAuditLoading] = useState(false)
   const [auditError, setAuditError] = useState(false)
+  const [auditClearing, setAuditClearing] = useState(false)
+  const [clearAuditOpen, setClearAuditOpen] = useState(false)
+  const auditRequest = useRef<AbortController | null>(null)
   useEffect(() => {
-    if (section !== 'tokens') return
+    if (section !== 'tokens' || auditClearing) return
     const ctrl = new AbortController()
+    auditRequest.current = ctrl
+    setAuditLoading(true)
     setAuditError(false)
-    apiGet<{ rows?: typeof auditItems }>('/api/admin/mcp/audit-logs?limit=50', { signal: ctrl.signal })
-      .then(result => { if (!ctrl.signal.aborted) setAuditItems(result?.rows || []) })
+    setAuditItems([])
+    apiGet<{ rows?: McpAuditRow[]; total: number }>(`/api/admin/mcp/audit-logs?limit=${auditPageSize}&offset=${auditPage * auditPageSize}`, { signal: ctrl.signal })
+      .then(result => {
+        if (ctrl.signal.aborted) return
+        const total = Math.max(0, result?.total || 0)
+        setAuditTotal(total)
+        const lastPage = Math.max(0, Math.ceil(total / auditPageSize) - 1)
+        if (auditPage > lastPage) setAuditPage(lastPage)
+        else setAuditItems(result?.rows || [])
+      })
       .catch(() => { if (!ctrl.signal.aborted) setAuditError(true) })
-    return () => ctrl.abort()
-  }, [section])
+      .finally(() => { if (!ctrl.signal.aborted) setAuditLoading(false) })
+    return () => {
+      ctrl.abort()
+      if (auditRequest.current === ctrl) auditRequest.current = null
+    }
+  }, [section, auditPage, auditRefresh, auditClearing])
   const [smtpRecipient, setSmtpRecipient] = useState('')
   const [deleteBackup, setDeleteBackup] = useState<{ id: string; file_name?: string } | null>(null)
   const [testingIntegration, setTestingIntegration] = useState('')
@@ -236,6 +270,9 @@ export function AdminSettings() {
       for (const [k, v] of changed) {
         if (k.startsWith('_') || v === undefined || v === null) continue
         payload[k] = k === TELEGRAM_COMMANDS ? normalizeTelegramCommands(String(v)) : typeof v === 'boolean' ? (v ? 'true' : 'false') : String(v)
+      }
+      if (original._settings_version != null && String(original._settings_version) !== '') {
+        payload._settings_version = String(original._settings_version)
       }
       const result = await apiPut<Record<string, any>>('/api/admin/settings', payload)
       if (result && typeof result === 'object' && !Array.isArray(result)) { setSettings(result); setOriginal(result) }
@@ -472,6 +509,11 @@ export function AdminSettings() {
                 <div className="sys87-field"><Label htmlFor="st-url">面板外部访问地址</Label><Input id="st-url" type="url" value={settings.public_base || ''} disabled={lockedKeys.has('public_base')} onChange={(e) => setField('public_base', e.target.value)} placeholder="https://example.com" /></div>
                 <div className="sys87-field"><Label htmlFor="st-node-host">节点对外地址</Label><Input id="st-node-host" disabled={lockedKeys.has('node_host_override')} value={settings.node_host_override || ''} onChange={(e) => setField('node_host_override', e.target.value)} /><small>只填写域名或 IP，不填写协议与端口。</small></div>
                 <div className="sys87-field sys87-full">
+                  <Label htmlFor="st-trusted-proxies">可信代理（Trusted Proxies）</Label>
+                  <Input id="st-trusted-proxies" disabled={lockedKeys.has('trusted_proxies')} value={settings.trusted_proxies || ''} onChange={(e) => setField('trusted_proxies', e.target.value)} placeholder="如 10.0.0.2, 172.18.0.0/16（留空则仅信任本机回环）" />
+                  <small>默认始终信任回环地址（127.0.0.1 / ::1）；反向代理在其他主机或容器网段时填写其 IP 或 CIDR，逗号分隔。非可信来源携带的 X-Forwarded-* 请求头将被忽略。</small>
+                </div>
+                <div className="sys87-field sys87-full">
                   <Button variant="outline" size="sm" className="justify-self-start" disabled={detectingHosts || lockedKeys.has('node_host_override')} onClick={async () => {
                     setDetectingHosts(true)
                     setHostCandidates([])
@@ -610,6 +652,9 @@ export function AdminSettings() {
                     </Button>
                   </div>
                 </div>
+                <div className="rounded-md border p-3 text-xs">
+                  私网目标保护：{settingsLoadError ? '无法读取配置' : settings.sb_block_private === '0' ? '已关闭' : '已开启'}（只读）
+                </div>
                 <div className="sys87-fields">
                   <div className="sys87-field sys87-switch sys87-full">
                     <span>Clash 输出启用 UDP</span>
@@ -680,20 +725,20 @@ export function AdminSettings() {
                 </div>
                 <div className="sys87-fields">
                   <div className="sys87-field sys87-switch sys87-full">
-                    <span>启用 OAuth2 / OIDC 单点登录</span>
-                    <Switch checked={Boolean(oauth.enabled)} onCheckedChange={(v) => setOauth((p) => ({ ...p, enabled: v }))} />
+                    <Label htmlFor="st-oauth-enabled">启用 OAuth2 / OIDC 单点登录</Label>
+                    <Switch id="st-oauth-enabled" checked={Boolean(oauth.enabled)} onCheckedChange={(v) => setOauth((p) => ({ ...p, enabled: v }))} />
                   </div>
                   <div className="sys87-field">
-                    <Label>显示名称</Label>
-                    <Input value={oauth.name || ''} onChange={(e) => setOauth((p) => ({ ...p, name: e.target.value }))} />
+                    <Label htmlFor="st-oauth-name">显示名称</Label>
+                    <Input id="st-oauth-name" value={oauth.name || ''} onChange={(e) => setOauth((p) => ({ ...p, name: e.target.value }))} />
                   </div>
                   <div className="sys87-field">
-                    <Label>Issuer URL</Label>
-                    <Input value={oauth.issuer || ''} onChange={(e) => setOauth((p) => ({ ...p, issuer: e.target.value }))} placeholder="https://auth.example.com" />
+                    <Label htmlFor="st-oauth-issuer">Issuer URL</Label>
+                    <Input id="st-oauth-issuer" value={oauth.issuer || ''} onChange={(e) => setOauth((p) => ({ ...p, issuer: e.target.value }))} placeholder="https://auth.example.com" />
                   </div>
                   <div className="sys87-field">
-                    <Label>Client ID</Label>
-                    <Input value={oauth.client_id || ''} onChange={(e) => setOauth((p) => ({ ...p, client_id: e.target.value }))} />
+                    <Label htmlFor="st-oauth-client-id">Client ID</Label>
+                    <Input id="st-oauth-client-id" value={oauth.client_id || ''} onChange={(e) => setOauth((p) => ({ ...p, client_id: e.target.value }))} />
                   </div>
                   <div className="sys87-field">
                     <Label htmlFor="st-oauth-redirect">OAuth2 回调地址</Label>
@@ -704,8 +749,8 @@ export function AdminSettings() {
                     <Switch id="st-oauth-register" checked={Boolean(oauth.auto_register)} onCheckedChange={v => setOauth(p => ({ ...p, auto_register: v }))} />
                   </div>
                   <div className="sys87-field">
-                    <Label>Client Secret</Label>
-                    <SecretInput autoComplete="new-password" placeholder="公共客户端可留空；*** 表示保留已保存密钥" value={oauth.client_secret || ''} onChange={(e) => setOauth((p) => ({ ...p, client_secret: e.target.value }))} />
+                    <Label htmlFor="st-oauth-secret">Client Secret</Label>
+                    <SecretInput id="st-oauth-secret" autoComplete="new-password" placeholder="公共客户端可留空；*** 表示保留已保存密钥" value={oauth.client_secret || ''} onChange={(e) => setOauth((p) => ({ ...p, client_secret: e.target.value }))} />
                   </div>
                 </div>
               </section>
@@ -734,29 +779,29 @@ export function AdminSettings() {
                     <small>测试使用已保存的 SMTP 配置；已修改时请先保存。</small>
                   </div>
                   <div className="sys87-field">
-                    <Label>服务器</Label>
-                    <Input value={settings.smtp_host || ''} disabled={lockedKeys.has('smtp_host')} onChange={(e) => setField('smtp_host', e.target.value)} />
+                    <Label htmlFor="st-smtp-host">服务器</Label>
+                    <Input id="st-smtp-host" value={settings.smtp_host || ''} disabled={lockedKeys.has('smtp_host')} onChange={(e) => setField('smtp_host', e.target.value)} />
                   </div>
                   <div className="sys87-field">
-                    <Label>端口</Label>
-                    <Input value={settings.smtp_port || ''} disabled={lockedKeys.has('smtp_port')} onChange={(e) => setField('smtp_port', e.target.value)} />
+                    <Label htmlFor="st-smtp-port">端口</Label>
+                    <Input id="st-smtp-port" value={settings.smtp_port || ''} disabled={lockedKeys.has('smtp_port')} onChange={(e) => setField('smtp_port', e.target.value)} />
                   </div>
                   <div className="sys87-field">
-                    <Label>发信账号</Label>
-                    <Input value={settings.smtp_user || ''} disabled={lockedKeys.has('smtp_user')} onChange={(e) => setField('smtp_user', e.target.value)} />
+                    <Label htmlFor="st-smtp-user">发信账号</Label>
+                    <Input id="st-smtp-user" value={settings.smtp_user || ''} disabled={lockedKeys.has('smtp_user')} onChange={(e) => setField('smtp_user', e.target.value)} />
                   </div>
                   <div className="sys87-field">
-                    <Label>密码 / 授权码</Label>
-                    <SecretInput value={settings.smtp_pass || ''} disabled={lockedKeys.has('smtp_pass')} onChange={(e) => setField('smtp_pass', e.target.value)} />
+                    <Label htmlFor="st-smtp-pass">密码 / 授权码</Label>
+                    <SecretInput id="st-smtp-pass" value={settings.smtp_pass || ''} disabled={lockedKeys.has('smtp_pass')} onChange={(e) => setField('smtp_pass', e.target.value)} />
                   </div>
                   <div className="sys87-field">
-                    <Label>发件人地址</Label>
-                    <Input value={settings.smtp_from || ''} disabled={lockedKeys.has('smtp_from')} onChange={(e) => setField('smtp_from', e.target.value)} />
+                    <Label htmlFor="st-smtp-from">发件人地址</Label>
+                    <Input id="st-smtp-from" value={settings.smtp_from || ''} disabled={lockedKeys.has('smtp_from')} onChange={(e) => setField('smtp_from', e.target.value)} />
                   </div>
                   <div className="sys87-field"><Label htmlFor="st-smtp-from-name">发件人名称</Label><Input id="st-smtp-from-name" value={settings.smtp_from_name || ''} disabled={lockedKeys.has('smtp_from_name')} onChange={(e) => setField('smtp_from_name', e.target.value)} /></div>
                   <div className="sys87-field">
-                    <Label>加密方式</Label>
-                    <Select value={settings.smtp_security || 'starttls'} disabled={lockedKeys.has('smtp_security')} onChange={(e) => setField('smtp_security', e.target.value)}>
+                    <Label htmlFor="st-smtp-security">加密方式</Label>
+                    <Select id="st-smtp-security" value={settings.smtp_security || 'starttls'} disabled={lockedKeys.has('smtp_security')} onChange={(e) => setField('smtp_security', e.target.value)}>
                       <option value="starttls">STARTTLS</option>
                       <option value="tls">SSL / TLS</option>
                       <option value="none">无加密</option>
@@ -789,12 +834,12 @@ export function AdminSettings() {
                 </div>
                 <div className="sys87-fields">
                   <div className="sys87-field sys87-full">
-                    <Label>Bot Token</Label>
-                    <SecretInput value={settings.telegram_bot_token || ''} disabled={lockedKeys.has('telegram_bot_token')} onChange={(e) => setField('telegram_bot_token', e.target.value)} />
+                    <Label htmlFor="st-tg-token">Bot Token</Label>
+                    <SecretInput id="st-tg-token" value={settings.telegram_bot_token || ''} disabled={lockedKeys.has('telegram_bot_token')} onChange={(e) => setField('telegram_bot_token', e.target.value)} />
                   </div>
                   <div className="sys87-field">
-                    <Label>Bot Username（自动获取）</Label>
-                    <Input value={settings.telegram_bot_username || ''} disabled />
+                    <Label htmlFor="st-tg-user">Bot Username（自动获取）</Label>
+                    <Input id="st-tg-user" value={settings.telegram_bot_username || ''} disabled />
                   </div>
                   {numberField('notify_expiry_days', '到期提前提醒（天）', '3', 1, 30)}
                   {numberField('notify_traffic_percent', '流量不足阈值（%）', '20', 1, 50)}
@@ -885,12 +930,12 @@ export function AdminSettings() {
                 </div>
                 <div className="sys87-fields">
                   <div className="sys87-field">
-                    <Label>ACME 注册邮箱</Label>
-                    <Input value={settings.acme_email || ''} onChange={(e) => setField('acme_email', e.target.value)} />
+                    <Label htmlFor="st-acme-email">ACME 注册邮箱</Label>
+                    <Input id="st-acme-email" value={settings.acme_email || ''} onChange={(e) => setField('acme_email', e.target.value)} />
                   </div>
                   <div className="sys87-field">
-                    <Label>Cloudflare API Token</Label>
-                    <SecretInput value={settings.cf_api_token || ''} onChange={(e) => setField('cf_api_token', e.target.value)} />
+                    <Label htmlFor="st-acme-cf">Cloudflare API Token</Label>
+                    <SecretInput id="st-acme-cf" value={settings.cf_api_token || ''} onChange={(e) => setField('cf_api_token', e.target.value)} />
                   </div>
                 </div>
               </section>
@@ -954,12 +999,12 @@ export function AdminSettings() {
                 </aside>
                 <div className="sys87-fields">
                   <div className="sys87-field">
-                    <Label>S3 / R2 Endpoint</Label>
-                    <Input value={backupCfg.endpoint || ''} onChange={(e) => setBackupCfg((p) => ({ ...p, endpoint: e.target.value }))} />
+                    <Label htmlFor="st-backup-endpoint">S3 / R2 Endpoint</Label>
+                    <Input id="st-backup-endpoint" value={backupCfg.endpoint || ''} onChange={(e) => setBackupCfg((p) => ({ ...p, endpoint: e.target.value }))} />
                   </div>
                   <div className="sys87-field">
-                    <Label>Bucket 名称</Label>
-                    <Input value={backupCfg.bucket || ''} onChange={(e) => setBackupCfg((p) => ({ ...p, bucket: e.target.value }))} />
+                    <Label htmlFor="st-backup-bucket">Bucket 名称</Label>
+                    <Input id="st-backup-bucket" value={backupCfg.bucket || ''} onChange={(e) => setBackupCfg((p) => ({ ...p, bucket: e.target.value }))} />
                   </div>
                   <div className="sys87-field">
                     <Label htmlFor="st-backup-access">Access Key ID</Label>
@@ -1162,9 +1207,77 @@ export function AdminSettings() {
                     })}
                   </div>
                 )}
-                <div className="space-y-2"><h3 className="font-semibold">近期 MCP 操作</h3>
-                  {auditError ? <p role="alert">无法读取 MCP 审计记录。</p> : auditItems.length ? <ul className="space-y-1 text-xs">{auditItems.map(item => <li key={item.id} className="flex flex-wrap items-center justify-between gap-2"><code>{item.tool_name}</code><span>{fmtDateTime(item.created_at)}{item.status ? ' · ' + item.status : ''}</span></li>)}</ul> : <EmptyState title="暂无近期 MCP 操作" />}
-                </div>
+                <section className="space-y-2" aria-label="MCP 调用审计">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="font-semibold">近期 MCP 操作</h3>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="inline-flex items-center gap-1.5 text-xs">
+                        <Switch
+                          checked={settings.mcp_audit_enabled == null || settings.mcp_audit_enabled === '' || isOn(settings.mcp_audit_enabled)}
+                          onCheckedChange={async (v) => {
+                            try {
+                              const payload: Record<string, string> = { mcp_audit_enabled: v ? 'true' : 'false' }
+                              if (original._settings_version != null && String(original._settings_version) !== '') {
+                                payload._settings_version = String(original._settings_version)
+                              }
+                              const saved = await apiPut<Record<string, any>>('/api/admin/settings', payload)
+                              if (saved && typeof saved === 'object') { setSettings(saved); setOriginal(saved) }
+                              toast.success(v ? '已开启 MCP 审计日志' : '已关闭 MCP 审计日志')
+                            } catch (e: any) { toast.error(e?.message || '更新日志开关失败') }
+                          }}
+                          aria-label="记录 MCP 审计日志"
+                        />
+                        <span>记录日志</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 text-xs">
+                        <span>保留天数</span>
+                        <Input
+                          type="number"
+                          min={0}
+                          max={3650}
+                          className="h-7 w-20 text-xs"
+                          value={settings.mcp_audit_retention_days ?? '30'}
+                          onChange={(e) => setField('mcp_audit_retention_days', e.target.value)}
+                          onBlur={async (e) => {
+                            const raw = e.target.value.trim()
+                            if (raw === String(original.mcp_audit_retention_days ?? '30')) return
+                            try {
+                              const payload: Record<string, string> = { mcp_audit_retention_days: raw || '0' }
+                              if (original._settings_version != null && String(original._settings_version) !== '') {
+                                payload._settings_version = String(original._settings_version)
+                              }
+                              const saved = await apiPut<Record<string, any>>('/api/admin/settings', payload)
+                              if (saved && typeof saved === 'object') { setSettings(saved); setOriginal(saved) }
+                              toast.success('审计日志保留时长已保存')
+                            } catch (err: any) { toast.error(err?.message || '保存保留天数失败') }
+                          }}
+                        />
+                      </label>
+                      <Button variant="outline" size="sm" disabled={auditClearing || auditLoading || auditError || auditTotal === 0} onClick={() => setClearAuditOpen(true)}>
+                        <Trash2 className="h-3.5 w-3.5" /> 清空日志
+                      </Button>
+                      <Button type="button" variant="outline" size="sm" disabled={auditLoading || auditClearing} onClick={() => setAuditRefresh(n => n + 1)}><RefreshCw className="size-4" />刷新日志</Button>
+                    </div>
+                  </div>
+                  {auditLoading ? <p role="status">{auditClearing ? '正在清空 MCP 审计日志…' : '正在读取 MCP 审计记录…'}</p> : auditError ? <p role="alert">无法读取 MCP 审计记录。</p> : auditItems.length ? (
+                    <ul className="space-y-2 text-xs">{auditItems.map(item => <li key={item.id} className="space-y-1 rounded-md border p-2 [overflow-wrap:anywhere]">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <code>{item.tool_name}</code>
+                        <span>{item.status || '未记录状态'}</span>
+                        <span>令牌：{item.token_name || (item.token_id ? '#' + item.token_id : '未记录')}</span>
+                        {typeof item.duration_ms === 'number' && <span>耗时：{item.duration_ms} ms</span>}
+                        <span>{fmtDateTime(item.created_at)}</span>
+                      </div>
+                      {item.args_summary && <p>参数摘要：{item.args_summary}</p>}
+                      {item.error_msg && <p>错误：{item.error_msg}</p>}
+                    </li>)}</ul>
+                  ) : <EmptyState title="暂无近期 MCP 操作" />}
+                  {!auditError && auditTotal > 0 && <div className="flex flex-wrap items-center justify-end gap-2">
+                    <span>第 {auditPage + 1} / {Math.ceil(auditTotal / auditPageSize)} 页，共 {auditTotal} 条</span>
+                    <Button type="button" variant="outline" size="sm" disabled={auditClearing || auditLoading || auditPage === 0} onClick={() => setAuditPage(n => n - 1)}>上一页</Button>
+                    <Button type="button" variant="outline" size="sm" disabled={auditClearing || auditLoading || (auditPage + 1) * auditPageSize >= auditTotal} onClick={() => setAuditPage(n => n + 1)}>下一页</Button>
+                  </div>}
+                </section>
               </section>
             )}
 
@@ -1183,6 +1296,25 @@ export function AdminSettings() {
         </div>
       </div>
 
+
+      <ConfirmDialog open={clearAuditOpen} onOpenChange={(open) => { if (!open && !auditClearing) setClearAuditOpen(false) }} title="清空全部 MCP 审计日志？" description="清空后历史 MCP 调用记录将无法恢复。" confirmText="确认清空" destructive loading={auditClearing} onConfirm={async () => {
+        if (auditClearing) return
+        auditRequest.current?.abort()
+        // Keep the status visible until the replacement read finishes. An
+        // aborted refresh already cleared the old rows, not the server log.
+        setAuditLoading(true)
+        setAuditClearing(true)
+        try {
+          await apiDelete('/api/admin/mcp/audit-logs')
+          setAuditItems([])
+          setAuditTotal(0)
+          setAuditPage(0)
+          setAuditRefresh(n => n + 1)
+          setClearAuditOpen(false)
+          toast.success('MCP 审计日志已清空')
+        } catch (e: any) { toast.error(e?.message || '清空失败') }
+        finally { setAuditClearing(false) }
+      }} />
 
       <ConfirmDialog open={Boolean(revokeToken)} onOpenChange={open => { if (!open && !tokenBusy) setRevokeToken(null) }} title={`吊销 ${revokeToken?.name || ''}？`} description="该令牌将立即失效，依赖它的客户端需要新令牌。" confirmText="确认吊销" destructive loading={tokenBusy} onConfirm={async () => {
         if (!revokeToken || tokenBusy) return

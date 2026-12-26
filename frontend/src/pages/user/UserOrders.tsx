@@ -1,8 +1,8 @@
 import { FilterChoices } from '@/components/shared/FilterChoices'
 import React, { useEffect, useRef, useState } from 'react'
 import { UserLedgerSummary56 } from './UserLedgerSummary56'
-import { RefreshCw, Undo2 } from 'lucide-react'
-import { apiGet, apiPost } from '@/api'
+import { Download, RefreshCw, Undo2 } from 'lucide-react'
+import { apiDownload, apiGet, apiPost } from '@/api'
 import { formatDateTime } from '@/utils/format'
 import { useToast } from '@/contexts/ToastContext'
 import { Card } from '@/components/ui/card'
@@ -32,6 +32,24 @@ interface UserOrder {
   refund_ratio?: number
   status: string
   created_at: number
+}
+
+interface UserOrderSummary {
+  total_orders: number
+  paid_orders: number
+  total_spend: number
+  refunded_orders: number
+  total_refunded: number
+  last_30d_orders: number
+  last_30d_spend: number
+}
+
+interface UserOrdersPageResponse {
+  orders?: UserOrder[]
+  total?: number
+  page?: number
+  page_size?: number
+  summary?: UserOrderSummary
 }
 
 interface RefundRequest {
@@ -80,11 +98,14 @@ export function UserOrders({ embedded = false }: { embedded?: boolean } = {}) {
   const [typeFilter,setTypeFilter] = useState('')
   const [tab, setTab] = useState<'orders' | 'refunds'>('orders')
   const [orders, setOrders] = useState<UserOrder[]>([])
+  const [serverTotal, setServerTotal] = useState<number | null>(null)
+  const [serverSummary, setServerSummary] = useState<UserOrderSummary | null>(null)
   const [requests, setRequests] = useState<RefundRequest[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(10)
+  const loadSeq = useRef(0)
 
   const [refundOrder, setRefundOrder] = useState<UserOrder | null>(null)
   const quoteSequence = useRef(0)
@@ -96,31 +117,66 @@ export function UserOrders({ embedded = false }: { embedded?: boolean } = {}) {
   const [reason, setReason] = useState('')
   const [submitting, setSubmitting] = useState(false)
 
-  const load = async () => {
+  const [exporting, setExporting] = useState(false)
+  function orderFilters(params = new URLSearchParams()) {
+    if (statusFilter) params.set('status', statusFilter)
+    if (typeFilter) params.set('type', typeFilter)
+    if (query.trim()) params.set('q', query.trim())
+    return params
+  }
+  const exportOrders = async () => {
+    setExporting(true)
+    try {
+      await apiDownload(`/api/user/orders/export?${orderFilters()}`, 'orders.csv')
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '订单导出失败')
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  const load = async (targetPage = page, targetPageSize = pageSize) => {
+    const seq = ++loadSeq.current
     setLoading(true)
     setError('')
     setReadWarn('')
     try {
+      const params = new URLSearchParams({
+        summary: '1',
+        page: String(targetPage),
+        page_size: String(targetPageSize),
+      })
+      orderFilters(params)
       const [oRes, rRes] = await Promise.allSettled([
-        apiGet<UserOrder[] | { orders?: UserOrder[] }>('/api/user/orders'),
+        apiGet<UserOrder[] | UserOrdersPageResponse>(`/api/user/orders?${params.toString()}`),
         apiGet<RefundRequest[]>('/api/user/refund-requests'),
       ])
+      if (seq !== loadSeq.current) return
       if (oRes.status === 'fulfilled') {
-        setOrders(Array.isArray(oRes.value) ? oRes.value : oRes.value?.orders || [])
+        const val = oRes.value
+        if (Array.isArray(val)) {
+          setOrders(val)
+          setServerTotal(null)
+          setServerSummary(null)
+        } else {
+          setOrders(Array.isArray(val?.orders) ? val.orders : [])
+          setServerTotal(typeof val?.total === 'number' ? val.total : null)
+          setServerSummary(val?.summary || null)
+        }
       }
       if (rRes.status === 'fulfilled' && Array.isArray(rRes.value)) setRequests(rRes.value)
       else setReadWarn('退款申请列表暂不可用，可刷新重试。')
       if (oRes.status === 'rejected') setError(oRes.reason?.message || '加载订单记录失败')
     } catch (e: any) {
-      setError(e?.message || '加载订单记录失败')
+      if (seq === loadSeq.current) setError(e?.message || '加载订单记录失败')
     } finally {
-      setLoading(false)
+      if (seq === loadSeq.current) setLoading(false)
     }
   }
 
   useEffect(() => {
-    load()
-  }, [])
+    void load(page, pageSize)
+  }, [page, pageSize, statusFilter, typeFilter, query]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const closeRefund = () => {
     if (submitLock.current) return
@@ -169,15 +225,24 @@ export function UserOrders({ embedded = false }: { embedded?: boolean } = {}) {
   if (error && orders.length === 0) return <ErrorState message={error} onRetry={load} />
 
   const pendingOrderIds = new Set(requests.filter((r) => r.status === 'pending').map((r) => r.order_id))
-  const filtered = orders.filter(o=>(!statusFilter || (statusFilter==='success' ? paid(o.status) : o.status===statusFilter)) &&
-    (!typeFilter || o.type===typeFilter) && (!query.trim() || `#${o.id} ${o.name || ''}`.toLowerCase().includes(query.trim().toLowerCase())))
-  const shownPage = Math.min(page,Math.max(1,Math.ceil(filtered.length/pageSize)))
-  const paged = filtered.slice((shownPage-1)*pageSize,shownPage*pageSize)
-  const paidCount=orders.filter(o=>paid(o.status)).length
-  const refunded=orders.filter(o=>o.status==='refunded')
+  const isServerPaged = serverTotal !== null
+  const filtered = isServerPaged
+    ? orders
+    : orders.filter(o=>(!statusFilter || (statusFilter==='success' ? paid(o.status) : o.status===statusFilter)) &&
+        (!typeFilter || o.type===typeFilter) && (!query.trim() || `#${o.id} ${o.name || ''}`.toLowerCase().includes(query.trim().toLowerCase())))
+  const totalFiltered = isServerPaged ? serverTotal : filtered.length
+  const shownPage = Math.min(page, Math.max(1, Math.ceil(totalFiltered / pageSize)))
+  const paged = isServerPaged ? orders : filtered.slice((shownPage-1)*pageSize, shownPage*pageSize)
+  const spend=(rows:UserOrder[])=>rows.reduce((n,o)=>n+(o.price_points||0),0)
+  const paidCount = serverSummary ? serverSummary.paid_orders : orders.filter(o=>paid(o.status)).length
+  const totalSpend = serverSummary ? serverSummary.total_spend : spend(orders.filter(o=>paid(o.status)))
+  const totalOrderCount = serverSummary ? serverSummary.total_orders : orders.length
+  const refundedCount = serverSummary ? serverSummary.refunded_orders : orders.filter(o=>o.status==='refunded').length
+  const totalRefunded = serverSummary ? serverSummary.total_refunded : orders.filter(o=>o.status==='refunded').reduce((n,o)=>n+(o.refunded_points||0),0)
   const thirtyDays=Date.now()/1000-30*86400
   const lastMonth=orders.filter(o=>paid(o.status)&&o.created_at>=thirtyDays)
-  const spend=(rows:UserOrder[])=>rows.reduce((n,o)=>n+(o.price_points||0),0)
+  const last30dSpend = serverSummary ? serverSummary.last_30d_spend : spend(lastMonth)
+  const last30dCount = serverSummary ? serverSummary.last_30d_orders : lastMonth.length
 
   return (
     <div className="space-y-4">
@@ -186,7 +251,7 @@ export function UserOrders({ embedded = false }: { embedded?: boolean } = {}) {
           <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">我的订单</h1>
           <p className="text-xs text-muted-foreground">查看套餐购买记录与退款申请进度</p>
         </div>
-        <div className="flex flex-wrap gap-2"><Button variant="ghost" size="sm" onClick={()=>navigate('/shop')}>去商城</Button><Button variant="outline" size="sm" onClick={load}>
+        <div className="flex flex-wrap gap-2"><Button variant="ghost" size="sm" onClick={()=>navigate('/shop')}>去商城</Button><Button variant="outline" size="sm" onClick={()=>void load()}>
           <RefreshCw className="h-3.5 w-3.5" /> 刷新
         </Button></div>
       </div>}
@@ -199,7 +264,7 @@ export function UserOrders({ embedded = false }: { embedded?: boolean } = {}) {
             tab === 'orders' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-muted'
           }`}
         >
-          全部订单 ({orders.length})
+          全部订单 ({totalOrderCount})
         </button>
         <button
           type="button"
@@ -213,16 +278,24 @@ export function UserOrders({ embedded = false }: { embedded?: boolean } = {}) {
       </div>
 
       {(error || readWarn) && <p role="alert" className="text-sm text-destructive">{[error,readWarn].filter(Boolean).join('；')}</p>}
-      {tab === 'orders' && orders.length>0 && <>
-        <section aria-label="最近订单统计" className="grid grid-cols-2 gap-2 lg:grid-cols-4">
-          {[[`消费 ${spend(orders.filter(o=>paid(o.status)))} 积分`,`成功 ${paidCount} 单`],[`最近订单 ${orders.length} 单`,'最多展示最近 100 单'],[`已退 ${refunded.reduce((n,o)=>n+(o.refunded_points||0),0)} 积分`,`退款 ${refunded.length} 单`],[`近 30 天消费 ${spend(lastMonth)} 积分`,`${lastMonth.length} 单（限已读取订单）`]].map(([big,small])=><Card key={big} className="grid gap-1 p-3 text-sm"><strong>{big}</strong><small className="text-muted-foreground">{small}</small></Card>)}
+      {tab === 'orders' && totalOrderCount > 0 && <>
+        <section aria-label={serverSummary ? '全部订单统计' : '最近订单统计'} className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+          {[
+            [`累计消费 ${totalSpend} 积分`, `成功 ${paidCount} 单`],
+            [`订单总数 ${totalOrderCount} 单`, serverSummary ? '全量历史汇总' : '最多展示最近 100 单'],
+            [`已退 ${totalRefunded} 积分`, `退款 ${refundedCount} 单`],
+            [`近 30 天消费 ${last30dSpend} 积分`, serverSummary ? `${last30dCount} 单` : `${last30dCount} 单（限已读取订单）`],
+          ].map(([big,small])=><Card key={big} className="grid gap-1 p-3 text-sm"><strong>{big}</strong><small className="text-muted-foreground">{small}</small></Card>)}
         </section>
         <UserLedgerSummary56 ledger="订单" entries={orders.filter(o=>paid(o.status)).map(o=>({date:o.created_at,label:orderType(o.type),value:o.price_points||0}))} />
         <div className="flex min-w-0 flex-wrap items-end gap-2">
           <FilterChoices showLabel label="订单状态" value={statusFilter} onChange={value=>{setStatusFilter(value);setPage(1)}} options={[["", "全部"], ["success", "已完成"], ["refunded", "已退款"]]} />
           <FilterChoices showLabel label="商品类型" value={typeFilter} onChange={value=>{setTypeFilter(value);setPage(1)}} options={[["", "全部"], ["plan", "订阅套餐"], ["traffic", "流量包"]]} />
-          <label className="grid min-w-44 flex-1 basis-52 gap-1 text-xs sm:flex-none">搜索套餐或订单号<Input type="search" value={query} onChange={e=>{setQuery(e.target.value);setPage(1)}} /></label>
+          <label className="grid min-w-44 flex-1 basis-52 gap-1.5 text-xs sm:flex-none">搜索套餐或订单号<Input type="search" value={query} onChange={e=>{setQuery(e.target.value);setPage(1)}} /></label>
           <Button variant="ghost" onClick={()=>{setQuery('');setTypeFilter('');setStatusFilter('');setPage(1)}}>重置筛选</Button>
+          <Button variant="outline" disabled={loading || exporting || !totalFiltered} onClick={exportOrders}>
+            <Download size={16} />{exporting ? '正在导出' : '导出筛选结果 CSV'}
+          </Button>
         </div>
       </>}
       {tab === 'orders' && (
@@ -278,9 +351,9 @@ export function UserOrders({ embedded = false }: { embedded?: boolean } = {}) {
             <Pagination
               page={shownPage}
               pageSize={pageSize}
-              total={filtered.length}
+              total={totalFiltered}
               onPageChange={setPage}
-              onPageSizeChange={setPageSize}
+              onPageSizeChange={(size) => { setPageSize(size); setPage(1) }}
             />
           </>
         )

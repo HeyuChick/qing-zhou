@@ -4,7 +4,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+
+	"qingzhou/internal/privatefile"
 )
 
 // BackupTo writes a consistent snapshot of the whole database to dst.
@@ -23,7 +26,7 @@ import (
 // everything in the WAL, and produces a single self-contained file with no
 // sidecars. Readers and writers keep working while it runs.
 //
-// dst must not already exist. The completed, fsynced 0600 snapshot is published
+// dst must not already exist. The completed, fsynced private snapshot is published
 // atomically without replacing any existing path, even under concurrent calls.
 // A failed snapshot leaves no partial destination or staging directory.
 func (s *Store) BackupTo(dst string) error {
@@ -46,7 +49,7 @@ func (s *Store) BackupTo(dst string) error {
 	// SQLite creates the file itself. Keep it inside a private same-filesystem
 	// directory until it has its final mode and has been synced, so even a
 	// permissive process umask never exposes an unfinished database.
-	dir, err := os.MkdirTemp(parent, ".qingzhou-vacuum-")
+	dir, err := privatefile.MkdirTemp(parent, ".qingzhou-vacuum-")
 	if err != nil {
 		return err
 	}
@@ -71,25 +74,32 @@ func (s *Store) BackupTo(dst string) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
+	if err := privatefile.Check(tmp); err != nil {
+		return err
+	}
 	// Link publishes complete bytes atomically AND refuses an existing name.
 	// Rename would clobber another concurrent backup (or a symlink) after the
 	// initial existence check. The staging file is on this same filesystem.
 	if err := os.Link(tmp, abs); err != nil {
 		return err
 	}
-	d, err := os.Open(parent)
-	if err != nil {
-		os.Remove(abs)
-		return err
-	}
-	err = d.Sync()
-	closeErr := d.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		os.Remove(abs)
-		return err
+	// On Windows, FlushFileBuffers on a directory handle always fails with
+	// ERROR_ACCESS_DENIED; the snapshot file itself was already fsynced above.
+	if runtime.GOOS != "windows" {
+		d, err := os.Open(parent)
+		if err != nil {
+			os.Remove(abs)
+			return err
+		}
+		err = d.Sync()
+		closeErr := d.Close()
+		if err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			os.Remove(abs)
+			return err
+		}
 	}
 	return nil
 }

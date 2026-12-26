@@ -1,7 +1,10 @@
+import { changedFields } from '@/utils/changedFields'
+import { CustomMachineTrafficHistory, MachineProbeHistory } from './MachineProbeHistory'
+import { AdminPortCheck } from '@/components/shared/AdminPortCheck'
 import { chartDateLabel, HeatTimeAxis, TimeChart } from '@/components/shared/ChartAxes'
 import { FilterChoices } from '@/components/shared/FilterChoices'
 import { DisclosureSummary } from '@/components/shared/DisclosureSummary'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   Activity,
@@ -92,6 +95,7 @@ interface ServerItem {
   local?: boolean
   singbox_version?: string
   probe_enabled?: boolean
+  probe_token?: string
   probe_version?: string
   probe_target_version?: string
   probe_outdated?: boolean
@@ -153,7 +157,7 @@ const tcpReasons: Record<string, string> = {
   timeout: '面板连接超时',
 }
 const tcpKey = (s: ServerItem) => [s.host, s.updated_at, s.enabled].join('|')
-type VersionReport = { nodes?: NodeVersion[]; min_supported?: string; current_release_version?: string }
+type VersionReport = { local_managed?: boolean; nodes?: NodeVersion[]; min_supported?: string; current_release_version?: string }
 type DNSDraft = { s: ServerItem; domain: string; domain_v6: string; sync_v4: boolean; sync_v6: boolean }
 type RelayView = { enabled: boolean; per_user_enabled: boolean; cumulative_enabled: boolean }
 type MonitoringSummary = { total_servers?: number; online?: number; offline?: number; alerts_unread?: number; summary?: { total_mem_used?: number; total_mem_total?: number; total_disk_used?: number; total_disk_total?: number } }
@@ -163,6 +167,15 @@ const probeTaskLabel = (server: ServerItem) => server.probe_outdated ? '升级�
 const displayBytes = (n?: number) => typeof n === 'number' && Number.isFinite(n) ? fmtBytes(n) : '—'
 const displayRate = (n?: number) => typeof n === 'number' && Number.isFinite(n) ? fmtBytes(n) + '/s' : '—'
 const displayUptime = (n?: number) => typeof n !== 'number' ? '—' : `${Math.floor(n / 86400)} 天 ${Math.floor(n % 86400 / 3600)} 小时`
+
+function serverExtra(s: ServerItem) {
+  return {
+    enabled: s.enabled !== false, use_sudo: s.use_sudo ?? false,
+    host_v6: s.host_v6 || '', domain: s.domain || '', domain_v6: s.domain_v6 || '',
+    ssh_key_path: s.ssh_key_path || '', config_path: s.config_path || '', systemd_unit: s.systemd_unit || '',
+    sing_box_bin: s.sing_box_bin || '', v2ray_listen: s.v2ray_listen || '',
+  }
+}
 
 export function AdminServers() {
   const location = useLocation()
@@ -181,12 +194,13 @@ export function AdminServers() {
   const [monitorError, setMonitorError] = useState('')
   const [chartError, setChartError] = useState('')
   const [history, setHistory] = useState<TrafficStatus>()
-  const [assets, setAssets] = useState<{ id: number; name: string; local?: boolean; form: AssetsDraft } | null>(null)
+  const [assets, setAssets] = useState<{ id: number; name: string; local?: boolean; original: AssetsDraft; form: AssetsDraft } | null>(null)
   const [assetsSaving, setAssetsSaving] = useState(false)
   const [cycleTarget, setCycleTarget] = useState<{id: number; name: string} | null>(null)
   const [calibration, setCalibration] = useState('')
   const [calibrationConfirm, setCalibrationConfirm] = useState(false)
   const [confirmAlerts, setConfirmAlerts] = useState(false)
+  const [localTarget, setLocalTarget] = useState<boolean | null>(null)
   const [confirmBusy, setConfirmBusy] = useState(false)
   const [updateKind,setUpdateKind] = useState<MachineUpdateKind>('core')
   const [updateConfirm,setUpdateConfirm] = useState<{kind:MachineUpdateKind;rows:ServerItem[]} | null>(null)
@@ -204,6 +218,27 @@ export function AdminServers() {
   const [dns, setDNS] = useState<DNSDraft | null>(null)
   const [dnsConfirm, setDNSConfirm] = useState(false)
   const [dnsSaving, setDNSSaving] = useState(false)
+  const [dnsZones,setDNSZones]=useState<{name:string}[]>()
+  const [dnsZone,setDNSZone]=useState('')
+  const [dnsPrefix,setDNSPrefix]=useState('')
+  const [dnsZonesError,setDNSZonesError]=useState(false)
+  const openDNS = useCallback((server: ServerItem) => {
+    setDNSZones(undefined)
+    setDNSZonesError(false)
+    setDNSZone('')
+    setDNSPrefix(server.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 55).replace(/-$/, '') || 'node-' + server.id)
+    setDNS({ s:server, domain:server.domain || '', domain_v6:server.domain_v6 || '', sync_v4:false, sync_v6:false })
+  }, [])
+  const dnsServerId=dns?.s.id
+  useEffect(()=>{
+    if(!dnsServerId)return
+    const ctrl=new AbortController()
+    apiGet<{zones:{name:string}[]}>('/api/admin/cf/zones',{signal:ctrl.signal}).then(data=>{
+      if(ctrl.signal.aborted)return
+      setDNSZones(Array.isArray(data?.zones)?data.zones:[])
+    }).catch(()=>{if(!ctrl.signal.aborted){setDNSZones([]);setDNSZonesError(true)}})
+    return ()=>ctrl.abort()
+  },[dnsServerId])
   const [enableConfirm, setEnableConfirm] = useState<{ s: ServerItem; enabled: boolean } | null>(null)
   const [connections, setConnections] = useState<Record<number, { status: string; ts: number }>>({})
   const [tcpResults, setTCPResults] = useState<Record<number, TCPResult & { configKey: string }>>({})
@@ -227,6 +262,15 @@ export function AdminServers() {
   const [alerts, setAlerts] = useState<AlertItem[]>([])
   const [alertHistoryOpen, setAlertHistoryOpen] = useState(false)
   const [loading, setLoading] = useState(true)
+  useEffect(() => {
+    const requestedServer = searchParams.get('dns_server')
+    if (loading || !requestedServer || tab !== 'servers') return
+    const next = new URLSearchParams(searchParams)
+    next.delete('dns_server')
+    const target = servers.find(server => server.id > 0 && String(server.id) === requestedServer)
+    if (target) openDNS(target)
+    setSearchParams(next, { replace: true })
+  }, [loading, openDNS, searchParams, servers, setSearchParams, tab])
   const [error, setError] = useState('')
 
   const [drawerOpen, setDrawerOpen] = useState(false)
@@ -264,8 +308,19 @@ export function AdminServers() {
   useEffect(()=>{
     const ctl=new AbortController()
     void refreshDiagnostics(ctl.signal)
-    const timer=window.setInterval(()=>void refreshDiagnostics(ctl.signal),5000)
-    return ()=>{ctl.abort();window.clearInterval(timer)}
+    const timer=window.setInterval(()=>{
+      if (document.visibilityState==='hidden') return
+      void refreshDiagnostics(ctl.signal)
+    },5000)
+    const onVisibility=()=>{
+      if (document.visibilityState==='visible') void refreshDiagnostics(ctl.signal)
+    }
+    document.addEventListener('visibilitychange',onVisibility)
+    return ()=>{
+      document.removeEventListener('visibilitychange',onVisibility)
+      ctl.abort()
+      window.clearInterval(timer)
+    }
   },[refresh])
 
   const load = async () => {
@@ -407,8 +462,7 @@ export function AdminServers() {
     setFormUser(s.ssh_user || 'root')
     setFormPass('')
     setFormLoc(s.location || '')
-    setFormExtra({ enabled: s.enabled !== false, use_sudo: s.use_sudo ?? false, host_v6: s.host_v6 || '', domain: s.domain || '', domain_v6: s.domain_v6 || '',
-      ssh_key_path: s.ssh_key_path || '', config_path: s.config_path || '', systemd_unit: s.systemd_unit || '', sing_box_bin: s.sing_box_bin || '', v2ray_listen: s.v2ray_listen || '' })
+    setFormExtra(serverExtra(s))
     setDrawerOpen(true)
   }
 
@@ -431,7 +485,15 @@ export function AdminServers() {
       for (const key of ['ssh_key', 'ssh_key_pass', 'sudo_password']) { if (!payload[key]) delete payload[key] }
       if (formPass) payload.ssh_password = formPass
       if (editing) {
-        await apiPut(`/api/admin/servers/${editing.id}`, payload)
+        // Compare normalized inputs with the row captured on open. A background
+        // refresh may have replaced the live list while the drawer was open.
+        const patch = changedFields(payload, {
+          name: editing.name.trim(), host: editing.host.trim(), port: editing.port || 22,
+          ssh_user: editing.ssh_user?.trim() || 'root', location: editing.location?.trim() || '',
+          ...serverExtra(editing),
+        })
+        if (!Object.keys(patch).length) return toast.info('没有需要保存的修改')
+        await apiPut(`/api/admin/servers/${editing.id}`, patch)
         toast.success('服务器资料已更新')
       } else {
         await apiPost('/api/admin/servers', payload)
@@ -454,7 +516,7 @@ export function AdminServers() {
   const offlineCount = summary?.offline
   const openAssets = (m: ServerItem) => {
     setCalibration('')
-    setAssets({ id: m.id, name: m.name, local: m.local, form: {
+    const form: AssetsDraft = {
       provider: m.provider || '', location: m.location || '', spec: m.spec || '', price: m.price ?? 0, notes: m.notes || '',
       expiry_date: m.expiry_date || 0, traffic_limit_bytes: m.traffic_limit_bytes || 0, public_show_traffic: m.public_show_traffic ?? true,
       public_show_price: m.public_show_price ?? true, probe_enabled: m.probe_enabled ?? false,
@@ -462,7 +524,8 @@ export function AdminServers() {
       traffic_accounting_mode: m.traffic_accounting_mode ?? 'sum', traffic_alert_percent: m.traffic_alert_percent || 80,
       expiry_notify_enabled: m.expiry_notify_enabled ?? false, expiry_notify_days: m.expiry_notify_days || 3,
       expiry_notify_mode: m.expiry_notify_mode ?? 'count', expiry_notify_count: m.expiry_notify_count || 1,
-    } })
+    }
+    setAssets({ id: m.id, name: m.name, local: m.local, form, original: form })
   }
   const applyCalibration = async () => {
     if (!assets || assetsSaving) return
@@ -484,8 +547,10 @@ export function AdminServers() {
     if (assets.form.expiry_notify_enabled && !assets.form.expiry_date) return toast.error('启用到期提醒前请先填写到期时间')
     setAssetsSaving(true)
     try {
-      const { probe_enabled, ...form } = assets.form
-      await apiPut(`/api/admin/servers/${assets.id}/monitor`, assets.local ? form : { ...form, probe_enabled })
+      const patch = changedFields(assets.form, assets.original)
+      if (assets.local) delete patch.probe_enabled
+      if (!Object.keys(patch).length) return toast.info('没有需要保存的修改')
+      await apiPut(`/api/admin/servers/${assets.id}/monitor`, patch)
       setAssets(null)
       toast.success('已保存资产')
       void load()
@@ -542,6 +607,23 @@ export function AdminServers() {
   }
   const versionFor = (id: number) => versions?.nodes?.find((v) => v.server_id === id)
   const localVersion = versionFor(0)
+  const localManaged = versions?.local_managed
+  async function changeLocalManagement() {
+    if (localTarget === null || confirmBusy) return
+    setConfirmBusy(true)
+    try {
+      const result = await apiPut<VersionReport>('/api/admin/nodes/singbox/local', { enabled: localTarget, confirm: true })
+      if (result?.local_managed !== localTarget) throw new Error('请刷新核对本机托管状态')
+      setVersions(previous => ({ ...previous, local_managed: localTarget }))
+      setLocalTarget(null)
+      toast.success(localTarget ? '已开启托管，正在检测并下发配置。' : '已关闭托管，本机服务仍可能运行。')
+      void load()
+    } catch (e: any) {
+      toast.error(e?.message || '保存本机托管状态失败')
+    } finally {
+      setConfirmBusy(false)
+    }
+  }
   const saveOrder = async (i: number, delta: number) => {
     const to = i + delta
     if (to < 0 || to >= servers.length) return
@@ -584,7 +666,6 @@ export function AdminServers() {
     }
   }
   const tcpTargets = servers.filter((server) => server.id > 0 && server.enabled !== false)
-  const openDNS = (s: ServerItem) => setDNS({ s, domain: s.domain || '', domain_v6: s.domain_v6 || '', sync_v4: false, sync_v6: false })
   const saveDNS = async () => {
     if (!dns) return
     setDNSSaving(true)
@@ -761,6 +842,7 @@ export function AdminServers() {
                       >
                         SSH 检测
                       </Button>
+                      <AdminPortCheck serverId={s.id} port={s.port || 22} label="SSH 端口检查" target={s.name} />
                       <Button variant="outline" size="sm" onClick={() => setCycleTarget({ id: s.id, name: s.name })}>流量分析</Button>
                       <Button variant="outline" size="sm" onClick={() => navigate(`/admin/setup?from=servers&server=${s.id}`)}>配置向导</Button>
                       <Button variant="outline" size="sm" onClick={() => openDNS(s)}>子域名</Button>
@@ -837,7 +919,26 @@ export function AdminServers() {
               })}
             </div>
           )}
-          {localVersion && <article className="sv88-local mt-3"><div><h3>{localVersion.name}<Badge variant="outline">本机</Badge></h3><small>{localVersion.version || '暂无版本记录'}{localVersion.checked_at ? ' · 检查于 ' + fmtDateTime(localVersion.checked_at) : ''}</small></div><div className="flex items-center gap-2"><Button size="sm" variant="outline" onClick={() => navigate('/admin/monitor/0')}>本机监控</Button><Button size="sm" variant="outline" disabled={updateBusy || localVersion.upgradable === false || localVersion.upgrading} onClick={() => setConfirmOp({ s: { id: 0, name: localVersion.name, host: '' }, kind: 'upgrade' })}>托管升级内核</Button></div></article>}
+          {localVersion && <article className="sv88-local mt-3 flex-wrap gap-3">
+            <div>
+              <h3>{localVersion.name}<Badge variant="outline">{localManaged === false ? '未托管' : '本机'}</Badge></h3>
+              {localManaged === false
+                ? <small>仅采集系统资源，跳过本机内核检测、配置下发和流量采集。</small>
+                : <small>{localVersion.version || '暂无版本记录'}{localVersion.checked_at ? ' · 检查于 ' + fmtDateTime(localVersion.checked_at) : ''}</small>}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {typeof localManaged === 'boolean' && <>
+                <Label htmlFor="manage-local-core">托管本机 sing-box</Label>
+                <Switch id="manage-local-core" checked={localManaged} disabled={confirmBusy || updateBusy || localVersion.upgrading} onCheckedChange={setLocalTarget} />
+              </>}
+              <Button size="sm" variant="outline" onClick={() => navigate('/admin/monitor/0')}>本机监控</Button>
+              <Button size="sm" variant="outline" disabled={localManaged === false || updateBusy || localVersion.upgradable === false || localVersion.upgrading} onClick={() => setConfirmOp({ s: { id: 0, name: localVersion.name, host: '' }, kind: 'upgrade' })}>托管升级内核</Button>
+            </div>
+          </article>}
+          <ConfirmDialog open={localTarget !== null} loading={confirmBusy} onOpenChange={open => { if (!open && !confirmBusy) setLocalTarget(null) }}
+            title={localTarget ? '开启本机 sing-box 托管？' : '关闭本机 sing-box 托管？'}
+            description={localTarget ? '将立即检测本机内核并下发配置，可能重启服务并短暂中断现有连接。' : '将停止本机检测、配置下发和流量采集。入站、订阅和历史记录会保留。已启动的服务仍会运行，旧凭据可能继续有效。'}
+            confirmText={localTarget ? '确认开启' : '确认关闭'} onConfirm={changeLocalManagement} />
         </TabsContent>
 
         <TabsContent value="monitor" className="space-y-4">
@@ -905,7 +1006,10 @@ export function AdminServers() {
             })}
             {timeline?.machines.length === 0 && <p className="qzmon-empty">暂无网络监控采样</p>}
           </section>
+          {selectedId != null && monList.length>0 && <MachineProbeHistory key={`probe-${selectedId}`} serverId={selectedId} />}
           {selectedId != null && history && <MachineTrafficHistory report={history} />}
+          {selectedId != null && monList.length>0 && <CustomMachineTrafficHistory key={`traffic-${selectedId}`} serverId={selectedId} />}
+
           <section className="qzmon-panel" aria-label="机器可用性">
             <div className="qzmon-head"><div><h3>机器可用性</h3><p>负载分级，独立于网络采样和流量。</p></div><div className="qzmon-range">
               {(['1h', '6h', '24h', '7d'] as const).map((r) => <Button key={r} size="sm" variant={r === availableRange ? 'default' : 'outline'} onClick={() => setAvailableRange(r)}>近 {r}</Button>)}
@@ -1011,6 +1115,14 @@ export function AdminServers() {
                   </div>}
                   <div className="qzmon-actions">
                     {selectedId == null && <Button size="sm" variant="outline" onClick={() => navigate(`/admin/monitor/${m.id}`)}>查看详情</Button>}
+                    {isRemoteProbe(m)&&!!m.probe_token&&m.probe_token!=='***'&&<Button size="sm" variant="outline" onClick={async()=>{
+                      if(!/^[A-Za-z0-9_-]+$/.test(m.probe_token||'')){toast.error('令牌格式异常，无法创建安装命令');return}
+                      try{
+                        const command="bash <(curl -fsSL "+new URL('/api/monitor/install.sh',window.location.origin).href+") '"+m.probe_token+"'"
+                        await navigator.clipboard.writeText(command)
+                        toast.success('已复制安装命令，内含探针令牌，请勿外传。')
+                      }catch{toast.error('无法访问剪贴板，未复制安装命令。')}
+                    }}>复制探针安装命令</Button>}
                     <Button size="sm" variant="outline" onClick={() => openAssets(m)}>编辑资产</Button>
                     {isRemoteProbe(m) && <Button size="sm" variant="outline" aria-label={`${probeTaskLabel(m)}：${m.name}`} disabled={updateBusy || probePending || probeSubmitting} onClick={() => setProbeTarget(m)}>{probePending ? '探针任务处理中' : probeTaskLabel(m)}</Button>}
                   </div>
@@ -1079,6 +1191,16 @@ export function AdminServers() {
         <SheetContent size="md"><SheetHeader><SheetTitle>配置子域名：{dns?.s.name}</SheetTitle><SheetDescription>域名用于客户端接入，不改变服务器 SSH 地址。</SheetDescription></SheetHeader>
           {dns && <SheetBody className="space-y-3">
             <div className="space-y-1.5"><Label htmlFor="sv-dns-v4">主子域名</Label><Input id="sv-dns-v4" value={dns.domain} onChange={(e) => setDNS({ ...dns, domain: e.target.value })} /></div>
+            {!!dnsZones?.length&&<fieldset className="grid gap-2 rounded border p-2">
+              <legend className="text-sm">从 Cloudflare 根域生成子域名</legend>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="grid gap-1.5 text-sm">根域<Select value={dnsZone} onChange={e=>setDNSZone(e.target.value)}><option value="">请选择根域</option>{dnsZones.map(z=><option key={z.name} value={z.name}>{z.name}</option>)}</Select></label>
+                <label className="grid gap-1.5 text-sm">子域名前缀<Input value={dnsPrefix} onChange={e=>setDNSPrefix(e.target.value.toLowerCase())} maxLength={60} /></label>
+              </div>
+              <Button type="button" size="sm" variant="outline" className="justify-self-start" disabled={!dnsZone||!/^[a-z0-9](?:[a-z0-9-]{0,58}[a-z0-9])?$/.test(dnsPrefix)} onClick={()=>setDNS({...dns,domain:dnsPrefix+'.'+dnsZone,...(dns.s.host_v6?{domain_v6:dnsPrefix+'-v6.'+dnsZone}:{})})}>填入域名</Button>
+              <p className="text-xs text-muted-foreground">仅填表，不会同步 DNS。有 IPv6 地址时同时生成 -v6 子域名。</p>
+            </fieldset>}
+            {dnsZonesError&&<p role="status" className="text-xs text-muted-foreground">无法读取 Cloudflare 根域，仍可手动填写。</p>}
             <div className="space-y-1.5"><Label htmlFor="sv-dns-v6">IPv6 子域名</Label><Input id="sv-dns-v6" value={dns.domain_v6} onChange={(e) => setDNS({ ...dns, domain_v6: e.target.value })} /></div>
             <div className="flex items-center justify-between gap-2"><Label htmlFor="sv-sync-v4">同步 Cloudflare A 记录</Label><Switch id="sv-sync-v4" checked={dns.sync_v4} onCheckedChange={(sync_v4) => setDNS({ ...dns, sync_v4 })} /></div>
             <div className="flex items-center justify-between gap-2"><Label htmlFor="sv-sync-v6">同步 Cloudflare AAAA 记录</Label><Switch id="sv-sync-v6" checked={dns.sync_v6} onCheckedChange={(sync_v6) => setDNS({ ...dns, sync_v6 })} /></div>

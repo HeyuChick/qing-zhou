@@ -1,3 +1,4 @@
+import { changedFields } from '@/utils/changedFields'
 import { DisclosureSummary } from '@/components/shared/DisclosureSummary'
 import { useEffect, useState } from 'react'
 import { ArrowDown, ArrowRight, ArrowUp, DownloadCloud, Edit3, GripVertical, Plus, RefreshCw, Trash2 } from 'lucide-react'
@@ -17,7 +18,7 @@ import { EmptyState, ErrorState, LoadingState } from '@/components/shared/EmptyS
 
 type AudienceTarget = { scope: 'node' | 'group'; id: number; name: string }
 type AudienceCounts = { nodes: Record<number, number>; groups: Record<number, number> }
-type NodeMachine = { id: number; name: string; location?: string }
+type NodeMachine = { id: number; name: string; location?: string; host?: string; host_v6?: string }
 type AudienceResult = { users: {user_id: number; username: string}[]; total: number; page_size: number }
 export function AdminNodes() {
   const toast = useToast()
@@ -33,8 +34,25 @@ export function AdminNodes() {
   const [counts, setCounts] = useState<AudienceCounts>()
   const [toggling, setToggling] = useState<number | null>(null)
   const [query, setQuery] = useState('')
+  const [showTopologyIP,setShowTopologyIP]=useState(false)
+  const [ackTarget,setAckTarget]=useState<{id:number;tag:string}|null>(null)
+  const [ackBusy,setAckBusy]=useState(false)
+  const acknowledge=async()=>{
+    if(!ackTarget||ackBusy)return
+    setAckBusy(true)
+    try{
+      await apiPost('/api/admin/sb/inbounds/'+ackTarget.id+'/ack-upstream',{})
+      setInbounds(rows=>rows.map(row=>row.id===ackTarget.id?{...row,upstream_broken:false}:row))
+      setAckTarget(null)
+      toast.success('已确认，仅清除提示，未更改路由')
+    }catch(e:unknown){toast.error(e instanceof Error?e.message:'未能清除提示')}
+    finally{setAckBusy(false)}
+  }
   const [mode, setMode] = useState<'nodes'|'topology'|'sources'>('nodes')
+  const [reuseGroup,setReuseGroup]=useState<{id:number;name:string}|null>(null)
+  const [reuseQuery,setReuseQuery]=useState('')
   const [editor, setEditor] = useState<'group'|'node'|'source'|'import'|null>(null)
+  const [openedForm, setOpenedForm] = useState<Record<string,any>>({})
   const [form, setForm] = useState<Record<string,any>>({})
   const [busy, setBusy] = useState(false)
   const [orderKind, setOrderKind] = useState<'node'|'group'>('node')
@@ -68,7 +86,9 @@ export function AdminNodes() {
   const show = (type:NonNullable<typeof editor>, data?:any) => {
     setEditor(type)
     const group_ids = selectedGroup === 'all' ? [] : [selectedGroup]
-    setForm(data ? {...data, group_ids:data.group_ids||[]} : {name:'', enabled:true, group_ids, type:'self_built',output_v4:true,output_v6:true,sort_order:0})
+    const initial = data ? { ...data, group_ids: data.group_ids || [] } : { name: '', enabled: true, group_ids, type: 'self_built', output_v4: true, output_v6: true, sort_order: 0 }
+    setOpenedForm(initial)
+    setForm(initial)
   }
   const openOrder = (kind: 'node'|'group' = 'node', groupId: number | null = null) => {
     const list = kind === 'group' ? groups : groupId === null ? nodes : nodes.filter(n => groupMatches(n, groupId))
@@ -121,12 +141,27 @@ export function AdminNodes() {
         toast.success(`已导入 ${res.imported} 个节点`)
       } else {
         const path = {group:'/api/admin/node-groups',node:'/api/admin/nodes',source:'/api/admin/node-sources'}[editor]
-        const body = editor==='group' ? {name,description:form.description||'',sort_order:Number(form.sort_order||0)}
-          : editor==='source' ? {name,url:String(form.url||'').trim(),enabled:form.enabled!==false,group_ids:form.group_ids||[]}
-          : {name,type:form.type,remark:form.remark||'',enabled:form.enabled!==false,group_ids:form.group_ids||[],source_id:form.source_id||0,
-            ...(form.type==='self_built'?{protocol:inbounds.find(i=>i.tag===form.inbound_tag)?.type||form.protocol,inbound_tag:form.inbound_tag,route_upstream_inbound_id:form.route_upstream_inbound_id||0,output_v4:form.output_v4!==false,output_v6:form.output_v6!==false}
-            :{protocol:form.protocol||'',share_link:form.share_link||''})}
-        if (form.id) await apiPut(path+'/'+form.id,body);else await apiPost(path,body)
+        const toPayload = (form: Record<string, any>) => {
+          const name = String(form.name || '').trim()
+          if (editor === 'group') return { name, description: form.description || '', sort_order: Number(form.sort_order || 0) }
+          if (editor === 'source') return { name, url: String(form.url || '').trim(), enabled: form.enabled !== false, group_ids: form.group_ids || [] }
+          return {
+            name, type: form.type, remark: form.remark || '', enabled: form.enabled !== false,
+            group_ids: form.group_ids || [], source_id: form.source_id || 0,
+            ...(form.type === 'self_built' ? {
+              protocol: inbounds.find(i => i.tag === form.inbound_tag)?.type || form.protocol,
+              inbound_tag: form.inbound_tag, route_upstream_inbound_id: form.route_upstream_inbound_id || 0,
+              output_v4: form.output_v4 !== false, output_v6: form.output_v6 !== false,
+            } : { protocol: form.protocol || '', share_link: form.share_link || '' }),
+          }
+        }
+        const body = toPayload(form)
+        if (form.id) {
+          // Group editing has a full-replacement API. Node and source PUTs merge missing fields.
+          const patch = editor === 'group' ? body : changedFields(body, toPayload(openedForm))
+          if (!Object.keys(patch).length) return toast.info('没有需要保存的修改')
+          await apiPut(path + '/' + form.id, patch)
+        } else await apiPost(path, body)
         toast.success('已保存')
       }
       setEditor(null)
@@ -192,7 +227,18 @@ export function AdminNodes() {
       ...(unmapped.length ? [{ key: 'unmapped', name: '分组不可用', items: unmapped }] : [])]
     : [{ key: selectedGroup, name: selectedGroupName, items: visibleNodes }]
 
-  const trace = (n:any) => {
+  const brokenInbound=(node:any)=>{
+    if(node.type==='external'||node.enabled===false||node.route_upstream_broken)return
+    let hop=inboundsByTag.get(node.inbound_tag)
+    const visited=new Set<number>()
+    while(hop?.enabled&&!visited.has(hop.id)){
+      if(hop.upstream_broken)return hop
+      const next=(!visited.size&&node.route_upstream_inbound_id)||hop.upstream_inbound_id
+      visited.add(hop.id)
+      hop=inbounds.find(row=>row.id===next)
+    }
+  }
+  const trace = (n:any, showAddress=false) => {
     if (n.type==='external') return ['外部来源','实际链路不可见']
     if (n.enabled===false) return ['节点已停用']
     if (n.route_upstream_broken) return ['引用的落地不可用']
@@ -201,7 +247,10 @@ export function AdminNodes() {
     if (!cur) return ['入口配置不可用']
     while (cur) {
       if (seen.has(cur.id)) return [...path,'检测到循环']
-      seen.add(cur.id); path.push(cur.tag)
+      seen.add(cur.id)
+      const machine=machinesByID.get(cur.server_id)
+      const addresses=[...new Set([machine?.host,machine?.host_v6].filter(Boolean))]
+      path.push(cur.tag+(showAddress&&addresses.length?' · '+addresses.join(' / '):''))
       if (!cur.enabled) return [...path,'入站已停用']
       if (cur.upstream_broken) return [...path,'引用的落地不可用']
       const next=(path.length===1&&n.route_upstream_inbound_id)||cur.upstream_inbound_id
@@ -216,6 +265,8 @@ export function AdminNodes() {
   for (const node of nodes) {
     if (node.inbound_tag) inboundUse.set(node.inbound_tag, (inboundUse.get(node.inbound_tag) || 0) + 1)
   }
+  const reuseCatalog=inbounds.filter(i=>i.enabled&&nodes.some(node=>node.type==='self_built'&&node.inbound_tag===i.tag))
+  const reuseMatches=reuseCatalog.filter(i=>[i.tag,i.type,i.listen_port,machinesByID.get(i.server_id)?.name].join(' ').toLowerCase().includes(reuseQuery.trim().toLowerCase()))
   const toggleNode = async (node: any, enabled: boolean) => {
     if (toggling !== null) return
     setToggling(node.id)
@@ -309,6 +360,8 @@ export function AdminNodes() {
                       <span className="min-w-0 text-xs text-muted-foreground">{configured.description}</span>
                       <div className="ml-auto flex flex-wrap gap-1">
                         <Button variant="ghost" size="sm" aria-label={`分组 ${configured.name} 的可用用户`} onClick={()=>openAudience('group', configured.id, configured.name)}>{audienceLabel('groups',configured.id)}</Button>
+                        <Button size="sm" variant="outline" aria-label={`添加节点到 ${configured.name}`} onClick={()=>show('node',{name:'',type:'self_built',enabled:true,output_v4:true,output_v6:true,group_ids:[configured.id]})}>添加节点</Button>
+                        <Button size="sm" variant="outline" aria-label={`复用入口到 ${configured.name}`} disabled={!reuseCatalog.length} onClick={()=>{setReuseQuery('');setReuseGroup(configured)}}>复用入口</Button>
                         {selectedGroup === 'all' && <Button size="sm" variant="ghost" disabled={groupSize < 2} onClick={()=>openOrder('node', configured.id)}><GripVertical className="size-3.5"/>组内排序</Button>}
                         <Button variant="ghost" size="icon" className="h-8 w-8" aria-label={`编辑分组 ${configured.name}`} onClick={()=>show('group', configured)}><Edit3 className="size-3.5"/></Button>
                         <Button variant="ghost" size="icon" className="h-8 w-8" aria-label={`删除分组 ${configured.name}`} onClick={()=>setDeleteTarget({name:configured.name,path:'/api/admin/node-groups',id:configured.id})}><Trash2 className="size-3.5 text-[var(--status-danger)]"/></Button>
@@ -375,8 +428,8 @@ export function AdminNodes() {
 
         <TabsContent value="topology" className="space-y-3">
           <Card className="space-y-3 p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2"><label className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-medium">当前节点组<Select containerClassName="max-w-56" value={String(selectedGroup)} onChange={e=>setSelectedGroup(e.target.value==='all'?'all':Number(e.target.value))}><option value="all">全部节点</option>{groups.map(g=><option key={g.id} value={g.id}>{g.name}</option>)}</Select></label><Button variant="ghost" onClick={()=>setMode('nodes')}>返回节点列表</Button></div>
-            <div className="divide-y divide-border">{visibleNodes.map(n=><article key={n.id} className="space-y-1.5 py-2.5"><strong className="text-sm">{n.name}</strong><ol aria-label={n.name+' 链路方向'} className="flex flex-wrap items-center gap-1.5">{trace(n).map((hop,i)=><li key={i} className="flex items-center gap-1.5 break-all text-xs">{i>0&&<ArrowRight size={13} aria-hidden="true"/>}<span className="rounded-md bg-muted px-2 py-1">{hop}</span></li>)}</ol></article>)}</div>
+            <div className="flex flex-wrap items-center justify-between gap-2"><label className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-medium">当前节点组<Select containerClassName="max-w-56" value={String(selectedGroup)} onChange={e=>setSelectedGroup(e.target.value==='all'?'all':Number(e.target.value))}><option value="all">全部节点</option>{groups.map(g=><option key={g.id} value={g.id}>{g.name}</option>)}</Select></label><label className="flex items-center gap-2 text-sm"><Switch checked={showTopologyIP} onCheckedChange={setShowTopologyIP} />显示链路地址</label><Button variant="ghost" onClick={()=>setMode('nodes')}>返回节点列表</Button></div>
+            <div className="divide-y divide-border">{visibleNodes.map(n=>{ const broken=brokenInbound(n); return <article key={n.id} className="space-y-1.5 py-2.5"><strong className="text-sm">{n.name}</strong><ol aria-label={n.name+' 链路方向'} className="flex flex-wrap items-center gap-1.5">{trace(n,showTopologyIP).map((hop,i)=><li key={i} className="flex items-center gap-1.5 break-all text-xs">{i>0&&<ArrowRight size={13} aria-hidden="true"/>}<span className="rounded-md bg-muted px-2 py-1">{hop}</span></li>)}</ol>{broken&&<Button size="sm" variant="outline" aria-label={'确认已知晓落地断开：'+broken.tag} onClick={()=>setAckTarget(broken)}>已知晓</Button>}</article>})}</div>
             {!visibleNodes.length&&<EmptyState title="当前分组下暂无链路"/>}
           </Card>
         </TabsContent>
@@ -444,6 +497,23 @@ export function AdminNodes() {
             })}
           </SheetBody>
           <SheetFooter><Button variant="outline" disabled={orderBusy} onClick={()=>setOrderOpen(false)}>取消</Button><Button disabled={orderBusy || !draftOrder.length} onClick={saveOrder}>{orderKind==='group'?'保存分组顺序':orderGroup===null?'保存全局顺序':'保存组内顺序'}</Button></SheetFooter>
+        </SheetContent>
+      </Sheet>
+      <ConfirmDialog open={!!ackTarget} onOpenChange={open=>{if(!open&&!ackBusy)setAckTarget(null)}} title="确认已知晓落地断开？" description="仅清除该入站的提示，不更改配置或连线。请另行确认是否需要重新选择落地。" confirmText="确认已知晓" loading={ackBusy} onConfirm={acknowledge} />
+      <Sheet open={!!reuseGroup} onOpenChange={open=>{if(!open)setReuseGroup(null)}}>
+        <SheetContent size="md">
+          <SheetHeader><SheetTitle>复用入口：{reuseGroup?.name}</SheetTitle><SheetDescription>复用已使用的入口配置，不复制凭据，也不覆盖原节点。选择入口后可为新节点单独指定落地。</SheetDescription></SheetHeader>
+          <SheetBody className="space-y-3">
+            <label className="grid gap-1.5 text-sm">搜索入口<Input value={reuseQuery} onChange={e=>setReuseQuery(e.target.value)} placeholder="标签、服务器、协议或端口" /></label>
+            {reuseMatches.length?<ul className="space-y-2">{reuseMatches.map(entry=><li key={entry.id} className="flex flex-wrap items-center justify-between gap-2 rounded border p-2 text-sm">
+              <span>{entry.tag} · {machinesByID.get(entry.server_id)?.name||(!entry.server_id?'本机':'服务器 #'+entry.server_id)} · {entry.type}{entry.listen_port?' :'+entry.listen_port:''}</span>
+              <Button size="sm" variant="outline" aria-label={`使用入口 ${entry.tag}`} onClick={()=>{
+                if(!reuseGroup)return
+                show('node',{name:entry.tag+' · 新线路',type:'self_built',enabled:true,output_v4:true,output_v6:true,inbound_tag:entry.tag,route_upstream_inbound_id:0,group_ids:[reuseGroup.id]})
+                setReuseGroup(null)
+              }}>使用入口</Button>
+            </li>)}</ul>:<EmptyState title="没有匹配的可复用入口" />}
+          </SheetBody>
         </SheetContent>
       </Sheet>
       <Sheet open={!!editor} onOpenChange={open=>{if(!open&&!busy)setEditor(null)}}>
