@@ -232,6 +232,7 @@ func (a *API) registerMCPInfraTools(srv *mcp.Server) {
 		if err := a.st.DeleteServer(in.ID); err != nil {
 			return nil, err
 		}
+		a.sshPool.Evict(in.ID)
 		a.sbRebuildLog()
 		return J{"deleted": true, "server_id": in.ID, "server_name": sv.Name}, nil
 	})
@@ -280,7 +281,7 @@ func (a *API) registerMCPInfraTools(srv *mcp.Server) {
 	// 7. upgrade_server_singbox
 	addMCPTool(a, srv, &mcp.Tool{
 		Name:        "upgrade_server_singbox",
-		Description: "异步触发指定节点（server_id=0 为本机）重装/升级为轻舟发布的 sing-box 构建（含 with_v2ray_api）。",
+		Description: "异步触发指定节点（server_id=0 为本机）重装/升级为轻舟发布的限速内核（含 with_v2ray_api 与 qz_bandwidth）。",
 	}, "mcp:servers", func(_ context.Context, _ mcpAuthInfo, in mcpServerIDIn) (any, error) {
 		id := in.ServerID
 		if id == store.LocalNodeID {
@@ -834,6 +835,9 @@ func (a *API) mcpSetupTelegram(ctx context.Context, in mcpSetupTelegramIn) (any,
 }
 
 func (a *API) mcpUpdateSettings(in map[string]string) (any, error) {
+	if err := validateOpsSettings(in); err != nil {
+		return nil, err
+	}
 	if len(in) == 0 {
 		return nil, errors.New("settings 不能为空")
 	}
@@ -931,8 +935,7 @@ func (a *API) mcpUpsertServer(in mcpUpsertServerIn) (any, error) {
 			Status:      "unknown",
 		}
 	}
-	oldHost := sv.Host
-	oldHostKey := sv.HostKey
+	previous := *sv
 	if strings.TrimSpace(in.Name) != "" {
 		sv.Name = strings.TrimSpace(in.Name)
 	}
@@ -1009,7 +1012,8 @@ func (a *API) mcpUpsertServer(in mcpUpsertServerIn) (any, error) {
 		if err := a.st.UpdateServer(*sv); err != nil {
 			return nil, fmt.Errorf("更新服务器失败: %w", err)
 		}
-		if oldHost != sv.Host && oldHostKey != "" {
+		a.evictChangedSSH(&previous, sv)
+		if previous.Host != sv.Host && previous.HostKey != "" {
 			_ = a.st.SetServerHostKey(sv.ID, "")
 		}
 		a.sbRebuildLog()

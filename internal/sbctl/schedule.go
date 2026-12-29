@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -135,9 +136,17 @@ func (c *Controller) scheduleLocked(target int64) SyncTicket {
 		return ticket
 	}
 	c.schedRunning = true
-	go c.drain()
+	c.drainWG.Add(1)
+	go func() {
+		defer c.drainWG.Done()
+		c.drain()
+	}()
 	return ticket
 }
+
+// Wait blocks until any in-flight async drain goroutine finishes. Called during
+// graceful shutdown before closing the database.
+func (c *Controller) Wait() { c.drainWG.Wait() }
 
 // drain runs queued rebuilds until nothing is pending, then exits. A full
 // rebuild subsumes any individually-queued servers, so they inherit its outcome
@@ -146,6 +155,8 @@ func (c *Controller) drain() {
 	for {
 		c.schedMu.Lock()
 		all := c.pendingAll
+		canary := c.pendingCanary
+		c.pendingCanary = 0
 		requestRevision := c.pendingAllRevision
 		c.pendingAll = false
 		c.pendingAllRevision = 0
@@ -171,16 +182,51 @@ func (c *Controller) drain() {
 			// would replace "SSH 下发失败: ..." on the machine that actually failed
 			// with the same generic line on every machine.
 			before := c.statusSeqs(servers)
-			c.runTrackedRebuild(requestRevision, c.Rebuild)
+			c.runTrackedRebuild(requestRevision, func() error {
+				return c.rebuildUntilStableWithCanary(false, true, canary)
+			})
 			st := c.status(AllTarget)
 			for _, id := range servers {
 				c.setStatusFromIfUntouched(id, st, before[id])
 			}
 			continue
 		}
-		for _, id := range servers {
-			id := id
+		c.deployQueued(servers, func(id int64) {
 			c.runOne(id, func() error { return c.rebuildServer(id, !strict[id]) })
+			if c.status(id).State == "ok" {
+				c.requeueBlockedEntries(id)
+			}
+		})
+	}
+}
+
+// requeueBlockedEntries automatically retries relay entry servers that were
+// previously aborted solely because landing server id had failed verification.
+func (c *Controller) requeueBlockedEntries(landingID int64) {
+	needs, err := deploymentDependencies(c.st)
+	if err != nil || len(needs) == 0 {
+		return
+	}
+	c.schedMu.Lock()
+	defer c.schedMu.Unlock()
+	if c.pendingAll {
+		return
+	}
+	for entryID, deps := range needs {
+		found := false
+		for _, d := range deps {
+			if d == landingID {
+				found = true
+				break
+			}
+		}
+		if !found || c.pendingServer[entryID] {
+			continue
+		}
+		st := c.syncStatus[entryID]
+		if st.State == "failed" && strings.Contains(st.Error, "已中止入口") {
+			c.pendingServer[entryID] = true
+			c.putStatusLocked(entryID, SyncStatus{State: "pending", At: time.Now().Unix()})
 		}
 	}
 }

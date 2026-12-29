@@ -97,23 +97,25 @@ func surgeWithProfile(proxies []*Proxy, subURL string, profile RoutingProfile, b
 	if len(sg.ai) > 0 {
 		b.WriteString("RULE-SET," + surgeAIRuleURL + "," + grpAIClash + ",update-interval=86400\n")
 	}
-	b.WriteString("DOMAIN-SET,https://raw.githubusercontent.com/Loyalsoldier/surge-rules/release/reject.txt,REJECT\n")
-	// 品牌定制：叠加 anti-AD（10万+中文区广告域名聚合，EasyList China/CJX 等十余上游，
-	// 每日更新）。与 Loyalsoldier reject 互补——实测中文 App/视频广告覆盖远超单一列表；
-	// RULE-SET 格式与 Egern 兼容（与 DOMAIN-SET 同为 Surge 远程资源）。
-	b.WriteString("RULE-SET,https://anti-ad.net/surge.txt,REJECT\n")
+	var out routing.Output
 	if bundle != nil && profile != ProfileProxyAll && !bundle.Empty() {
-		out := bundle.Compile(routing.Target{
+		out = bundle.Compile(routing.Target{
 			ClashProxy: grpSelectClash, ClashAI: grpAIClash,
 			SingboxProxy: tagProxy, SingboxAI: tagAI,
 			HasAI: hasAI || len(sg.ai) > 0, AssetBase: bundle.AssetBase,
 		})
-		for _, note := range out.SurgeNotes {
-			b.WriteString("# " + strings.ReplaceAll(note, "\n", " ") + "\n")
-		}
-		for _, line := range out.Surge {
-			b.WriteString(line + "\n")
-		}
+	}
+	for _, line := range out.Surge[:out.SurgeBeforeBlock] {
+		b.WriteString(line + "\n")
+	}
+	b.WriteString("DOMAIN-SET,https://raw.githubusercontent.com/Loyalsoldier/surge-rules/release/reject.txt,REJECT\n")
+	// 品牌定制：用 anti-AD 补充 Loyalsoldier 的广告域名规则。
+	b.WriteString("RULE-SET,https://anti-ad.net/surge.txt,REJECT\n")
+	for _, note := range out.SurgeNotes {
+		b.WriteString("# " + strings.ReplaceAll(note, "\n", " ") + "\n")
+	}
+	for _, line := range out.Surge[out.SurgeBeforeBlock:] {
+		b.WriteString(line + "\n")
 	}
 	// Legacy keeps Surge's historical CN bypass exactly as it was. The explicit
 	// cn-direct profile chooses the same behavior; proxy-all omits the rule so

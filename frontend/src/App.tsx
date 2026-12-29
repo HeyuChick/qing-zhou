@@ -20,6 +20,7 @@ const UserNotices = lazy(() => import('@/pages/user/UserNotices').then(page => (
 const UserHelp = lazy(() => import('@/pages/user/UserHelp').then(page => ({ default: page.UserHelp })))
 const UserAccount = lazy(() => import('@/pages/user/UserAccount').then(page => ({ default: page.UserAccount })))
 
+const StaffConsole = lazy(() => import('@/pages/admin/StaffConsole').then(page => ({ default: page.StaffConsole })))
 const AdminOverview = lazy(() => import('@/pages/admin/AdminOverview').then(page => ({ default: page.AdminOverview })))
 const AdminUsers = lazy(() => import('@/pages/admin/AdminUsers').then(page => ({ default: page.AdminUsers })))
 const AdminPackages = lazy(() => import('@/pages/admin/AdminPackages').then(page => ({ default: page.AdminPackages })))
@@ -58,7 +59,7 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
 }
 
 function RequireAdmin({ children }: { children: React.ReactNode }) {
-  const { loaded, isLoggedIn, isAdmin } = useAuth()
+  const { loaded, isLoggedIn, isAdmin, user } = useAuth()
   const location = useLocation()
   if (!loaded) {
     return (
@@ -68,7 +69,7 @@ function RequireAdmin({ children }: { children: React.ReactNode }) {
     )
   }
   if (!isLoggedIn) return <Navigate to={loginRedirectTo(location.pathname, location.search)} replace />
-  if (!isAdmin) return <Navigate to="/dashboard" replace />
+  if (!isAdmin) return <Navigate to={user?.staff_role ? '/operations' : '/dashboard'} replace />
   if (location.pathname === '/admin' && new URLSearchParams(location.search).get('checklist') === '1') {
     return <Navigate to="/admin/setup" replace />
   }
@@ -114,6 +115,7 @@ export function AppRoutes() {
       <Route path="/oauth2/callback" element={<OAuthCallback />} />
 
       {/* 用户端工作台 */}
+      <Route path="/operations" element={<UserRoute element={<StaffConsole />} />} />
       <Route path="/dashboard" element={<UserRoute element={<UserDashboard />} />} />
       <Route path="/sub" element={<UserRoute element={<UserSub />} />} />
       <Route path="/routing" element={<UserRoute element={<UserRouting />} />} />

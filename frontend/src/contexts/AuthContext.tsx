@@ -11,6 +11,7 @@ export interface User {
   email_change_via_oidc?: boolean
   role: string
   is_admin: boolean
+  staff_role?: '' | 'auditor' | 'operator'
   status: string
   points: number
 }

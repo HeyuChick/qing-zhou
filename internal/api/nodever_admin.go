@@ -95,7 +95,7 @@ func (a *API) handleAdminNodeVersions(w http.ResponseWriter, r *http.Request) {
 	jobs := a.upgradeSnapshot()
 	managed := a.st.LocalSingboxManaged()
 	local := viewFor(store.LocalNodeID, "面板本机", "", true, managed, observed, jobs)
-	local.Upgradable = local.Upgradable && a.defaultManagedLocalTarget()
+	local.Upgradable = local.Version != sbver.BandwidthVersion && local.Upgradable && a.defaultManagedLocalTarget()
 	rows := []nodeVersionView{local}
 	_, releaseErr := managedUpgradeRelease()
 	rows[0].Upgradable = rows[0].Upgradable && releaseErr == nil && a.defaultManagedLocalTarget()
@@ -103,7 +103,7 @@ func (a *API) handleAdminNodeVersions(w http.ResponseWriter, r *http.Request) {
 	for _, sv := range servers {
 		v := viewFor(sv.ID, sv.Name, sv.Host, false, sv.Enabled, observed, jobs)
 		// Without credentials there is no way in, so the button must not pretend.
-		v.Upgradable = releaseErr == nil && serverHasCredentials(sv) && sshctl.DefaultManagedSingBoxTarget(sv.SingBoxBin, sv.ConfigPath, sv.SystemdUnit)
+		v.Upgradable = v.Version != sbver.BandwidthVersion && releaseErr == nil && serverHasCredentials(sv) && sshctl.DefaultManagedSingBoxTarget(sv.SingBoxBin, sv.ConfigPath, sv.SystemdUnit)
 		rows = append(rows, v)
 	}
 	ok(w, J{
@@ -113,7 +113,10 @@ func (a *API) handleAdminNodeVersions(w http.ResponseWriter, r *http.Request) {
 		"vision_fixed_version":    sbver.VisionFramingFixVersion,
 		"transport_fixed_version": sbver.TransportReadBufferFixVersion,
 		"trojan_fixed_version":    sbver.TrojanHandshakeFixVersion,
-		"current_release_version": sbver.CurrentReleaseVersion,
+		// The managed installer now ships the bandwidth-enabled qing-zhou core.
+		// This is also the frontend's upgrade target, so it must be the exact
+		// kernel the upgrade endpoint downloads and verifies.
+		"current_release_version": sbver.BandwidthVersion,
 		"realm_min_version":       sbver.HysteriaRealmMinVersion,
 	})
 }
@@ -323,7 +326,7 @@ func (a *API) upgradeRemoteSingBox(ctx context.Context, id int64) (string, error
 	if err != nil {
 		return "", err
 	}
-	return rm.UpgradeSingBox(ctx, sbctl.SSHConfigFor(sv), assets.ManagedUpgradeScript(), tag, sbver.CurrentReleaseVersion)
+	return rm.UpgradeSingBox(ctx, sbctl.SSHConfigFor(sv), assets.ManagedUpgradeScript(), tag, sbver.BandwidthVersion)
 }
 
 // localSingboxBinDir is where the install script puts the binary — it must stay
@@ -341,7 +344,7 @@ func upgradeLocalSingBox(ctx context.Context) (string, error) {
 		return "", err
 	}
 	systemdRun, _ := exec.LookPath("systemd-run")
-	argv := localInstallArgv(dirReadOnly(localSingboxBinDir), systemdRun, tag, sbver.CurrentReleaseVersion)
+	argv := localInstallArgv(dirReadOnly(localSingboxBinDir), systemdRun, tag, sbver.BandwidthVersion)
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Stdin = strings.NewReader(assets.ManagedUpgradeScript())
 	out, err := cmd.CombinedOutput()

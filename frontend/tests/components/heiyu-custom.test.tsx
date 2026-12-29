@@ -1,6 +1,6 @@
 import { describe, expect, it, vi, afterEach } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, useLocation } from 'react-router-dom'
 import { AppRoutes } from '@/App'
 import { WorkspaceShell } from '@/components/shared/WorkspaceShell'
 
@@ -81,6 +81,15 @@ vi.mock('@/pages/user/UserDashboard', () => ({
   UserDashboard: () => <div>USER_DASHBOARD_VIEW</div>,
 }))
 
+vi.mock('@/pages/admin/StaffConsole', () => ({
+  StaffConsole: () => <div>STAFF_CONSOLE_VIEW</div>,
+}))
+
+function CurrentLocation() {
+  const { pathname, search } = useLocation()
+  return <output aria-label="current location">{pathname + search}</output>
+}
+
 afterEach(() => {
   mockState.loaded = true
   mockState.isLoggedIn = false
@@ -124,6 +133,33 @@ describe('heiyu-custom React frontend customizations', () => {
       </MemoryRouter>,
     )
     expect(await screen.findByText('PUBLIC_HOME_MONITOR')).toBeInTheDocument()
+  })
+
+  it('preserves the admin destination in the standalone login URL', async () => {
+    render(
+      <MemoryRouter initialEntries={['/admin?checklist=1']}>
+        <AppRoutes />
+        <CurrentLocation />
+      </MemoryRouter>,
+    )
+    await waitFor(() => expect(screen.getByLabelText('current location')).toHaveTextContent(
+      '/login?redirect=%2Fadmin%3Fchecklist%3D1',
+    ))
+  })
+
+  it.each([
+    ['operator', 'STAFF_CONSOLE_VIEW'],
+    ['auditor', 'STAFF_CONSOLE_VIEW'],
+    ['', 'USER_DASHBOARD_VIEW'],
+  ])('redirects non-admin with staff role "%s" from an admin route', async (staffRole, view) => {
+    mockState.isLoggedIn = true
+    mockState.user = { id: 2, username: 'alice', email_verified: true, is_admin: false, staff_role: staffRole }
+    render(
+      <MemoryRouter initialEntries={['/admin']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    expect(await screen.findByText(view)).toBeInTheDocument()
   })
 
   it('shows email unverified banner with resend button and hides it when email_gate_exempt is true', async () => {

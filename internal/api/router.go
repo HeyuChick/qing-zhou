@@ -18,6 +18,7 @@ import (
 	"qingzhou/internal/cfdns"
 	"qingzhou/internal/mailer"
 	"qingzhou/internal/sbctl"
+	"qingzhou/internal/sshctl"
 	"qingzhou/internal/store"
 	"qingzhou/internal/telegram"
 	"qingzhou/internal/themes"
@@ -31,6 +32,7 @@ const RequestTimeout = 30 * time.Second
 const ServerWriteTimeout = RequestTimeout + 15*time.Second
 
 type API struct {
+	localInboundHealth inboundHealthState
 	sourceClient       *http.Client
 	upstreamClient     *http.Client
 	pingSlots          chan struct{}
@@ -104,12 +106,14 @@ type API struct {
 	// Where server rows may keep SSH private keys as files. Empty disables the
 	// feature; see sshctl/keyfile.go.
 	sshKeyDir string
+	sshPool   sshctl.Pool
 
 	// Node restart-loop watching (restartalert.go). Both are buffered and both
 	// are written to with a non-blocking send, so neither config deployment nor
 	// the watcher can ever wait on the one behind it.
 	restartCh chan restartEvent
-	opsCh     chan string
+	opsCh     chan opsAlert
+	subWatch  subscriptionWatch
 	// monitorIntervalCh resets the panel host's local sampler when an admin
 	// changes the same cadence remote probes receive. Coalesced and non-blocking.
 	monitorIntervalCh chan struct{}
@@ -181,9 +185,9 @@ func (a *API) sbSyncInterval() time.Duration {
 }
 
 // sbScheduleServer queues an async rebuild of specific servers (0 = local panel),
-// deduplicating and skipping zero ids. Used by save/delete paths that previously
-// blocked on a synchronous per-server SSH push and could time out.
+// deduplicating and invalidating the subscription link cache.
 func (a *API) sbScheduleServer(serverIDs ...int64) {
+	a.invalidateAllLinks()
 	if a.sbctl == nil {
 		return
 	}
@@ -195,6 +199,27 @@ func (a *API) sbScheduleServer(serverIDs ...int64) {
 		seen[id] = true
 		a.sbctl.ScheduleRebuildServer(id)
 	}
+}
+
+// sbScheduleMixedServers schedules rebuilds only for servers that host enabled
+// mixed (HTTP/SOCKS5) inbounds, avoiding restarts on unrelated proxy servers.
+func (a *API) sbScheduleMixedServers() {
+	inbounds, err := a.st.ListSbInbounds()
+	if err != nil {
+		a.sbRebuildLog()
+		return
+	}
+	var ids []int64
+	for _, ib := range inbounds {
+		if ib.Enabled && ib.Type == "mixed" {
+			ids = append(ids, ib.ServerID)
+		}
+	}
+	if len(ids) == 0 {
+		a.invalidateAllLinks()
+		return
+	}
+	a.sbScheduleServer(ids...)
 }
 
 func New(st *store.Store, secret []byte, mail *mailer.Mailer) *API {
@@ -229,7 +254,7 @@ func New(st *store.Store, secret []byte, mail *mailer.Mailer) *API {
 		linkCache:         make(map[int64]linkCacheEntry),
 		subRenderCache:    make(map[string]subRenderCacheEntry),
 		restartCh:         make(chan restartEvent, restartEventQueue),
-		opsCh:             make(chan string, opsMessageQueue),
+		opsCh:             make(chan opsAlert, opsMessageQueue),
 		monitorIntervalCh: make(chan struct{}, 1),
 		alertIntervalCh:   make(chan struct{}, 1),
 	}
@@ -349,6 +374,7 @@ func (a *API) Router() http.Handler {
 		pr.Post("/api/user/oauth2/unbind", a.handleOAuthUnbind)
 		pr.Get("/api/user/plans", a.handleUserPlans)
 		pr.Put("/api/user/plans/{id}/auto-renew", a.handleUserPlanAutoRenew)
+		pr.Post("/api/user/plans/{id}/subscription", a.handlePlanPreference)
 		pr.Get("/api/user/subscription", a.handleSubscription)
 		pr.Get("/api/user/subscription/content", a.handleSubscriptionContent)
 		pr.Get("/api/user/preferences", a.handleUserGetPreferences)
@@ -382,6 +408,7 @@ func (a *API) Router() http.Handler {
 		pr.Delete("/api/user/routing/rules/{id}", a.handleUserRoutingDeleteRule)
 		pr.Get("/api/user/routing/rule-sets/{id}/entries", a.handleUserRoutingEntries)
 		pr.Get("/api/user/routing/effective", a.handleUserRoutingEffective)
+		pr.Post("/api/user/routing/trace", a.handleUserRoutingTrace)
 		pr.Get("/api/user/proxies", a.handleUserProxies)
 		pr.Get("/api/user/proxy-account", a.handleUserProxyAccount)
 		pr.Put("/api/user/proxy-account", a.handleUpdateUserProxyAccount)
@@ -420,8 +447,13 @@ func (a *API) Router() http.Handler {
 	// Admin only
 	r.Group(func(ar chi.Router) {
 		ar.Use(a.authMiddleware)
+		ar.Use(a.resolveAdminSession)
+		ar.Use(a.auditAdminWrites)
 		ar.Use(a.requireAdmin)
 		ar.Use(a.enforceAPITokenScope)
+		ar.Get("/api/admin/staff", a.handleStaffAccounts)
+		ar.Put("/api/admin/staff/{id}", a.handleSetStaffRole)
+		ar.Put("/api/admin/nodes/{id}/enabled", a.handleNodeEnabled)
 		ar.Get("/api/admin/tokens", a.handleAdminListAPITokens)
 		ar.Post("/api/admin/tokens", a.handleAdminCreateAPIToken)
 		ar.Put("/api/admin/tokens/{id}/mcp-scopes", a.handleAdminUpdateMCPTokenScopes)
@@ -490,6 +522,7 @@ func (a *API) Router() http.Handler {
 		ar.Get("/api/admin/orders", a.handleAdminListOrders)
 		ar.Get("/api/admin/users/{id}/orders", a.handleAdminUserOrders)
 		ar.Get("/api/admin/users/{id}/plans", a.handleAdminUserPlans)
+		ar.Post("/api/admin/users/{id}/plans/{planID}/change", a.handleAdminChangePlan)
 		ar.Post("/api/admin/users/{id}/plans/{planID}/entitlement", a.handleAdminEditManualEntitlement)
 		ar.Delete("/api/admin/users/{id}/plans/{planID}", a.handleAdminDeleteUserPlan)
 		ar.Post("/api/admin/users/{id}/plans/{planID}/traffic", a.handleAdminAdjustUserPlanTraffic)
@@ -550,6 +583,8 @@ func (a *API) Router() http.Handler {
 		ar.Get("/api/admin/sb/sync-status", a.handleAdminSbSyncStatus)
 		// Re-push config to a machine whose last sync failed. Queued, not awaited.
 		ar.Post("/api/admin/sb/resync", a.handleAdminSbResync)
+		ar.Post("/api/admin/sb/canary", a.handleAdminSbCanary)
+		ar.Post("/api/admin/sb/listener-check", a.handleAdminSbListenerCheck)
 		ar.Get("/api/admin/sb/inbounds", a.handleAdminListSbInbounds)
 		ar.Post("/api/admin/sb/inbounds", a.handleAdminSaveSbInbound)
 		// Before the /{id} routes: chi would otherwise read "reorder" as an id.
@@ -598,7 +633,10 @@ func (a *API) Router() http.Handler {
 		ar.Post("/api/admin/monitor/servers/{id}/probe/upgrade", a.handleAdminProbeUpgrade)
 		ar.Get("/api/admin/monitor/health-timeline", a.handleHealthTimeline)
 		ar.Get("/api/admin/monitor/heatmap", a.handleMonitorHeatmap)
+		ar.Get("/api/admin/monitor/subscriptions", a.handleSubscriptionWatch)
 		ar.Get("/api/admin/monitor/alerts", a.handleMonitorAlerts)
+		ar.Get("/api/admin/monitor/alerts/archive-preview", a.handleAlertArchivePreview)
+		ar.Put("/api/admin/monitor/alerts/{id}/retention", a.handleAlertRetention)
 		ar.Post("/api/admin/monitor/alerts/{id}/read", a.handleMarkAlertRead)
 		ar.Post("/api/admin/monitor/alerts/read-all", a.handleMarkAllAlertsRead)
 
@@ -622,6 +660,7 @@ func (a *API) Router() http.Handler {
 		ar.Get("/api/admin/routing/presets", a.handleAdminRoutingPresets)
 		ar.Post("/api/admin/routing/presets/{key}/enable", a.handleAdminRoutingEnablePreset)
 		ar.Post("/api/admin/routing/preview", a.handleAdminRoutingPreview)
+		ar.Post("/api/admin/routing/trace", a.handleAdminRoutingTrace)
 		ar.Get("/api/admin/routing/settings", a.handleAdminRoutingGetSettings)
 		ar.Put("/api/admin/routing/settings", a.handleAdminRoutingPutSettings)
 		ar.Get("/api/admin/nodes", a.handleAdminListNodes)
@@ -683,6 +722,7 @@ func (a *API) Router() http.Handler {
 		ar.Get("/api/admin/code-batches/{kind}/{batch}/export", a.handleCodeBatchCSV)
 		ar.Post("/api/admin/code-batches/{kind}/{batch}/disable", a.handleDisableCodeBatch)
 		ar.Get("/api/admin/reg-codes", a.handleAdminListRegCodes)
+		ar.Get("/api/admin/reg-codes/{id}/uses", a.handleAdminRegCodeUses)
 		ar.Post("/api/admin/reg-codes/generate", a.handleAdminGenerateRegCodes)
 		ar.Put("/api/admin/reg-codes/{id}", a.handleAdminUpdateRegCode)
 		ar.Delete("/api/admin/reg-codes/{id}", a.handleAdminDeleteRegCode)
@@ -754,6 +794,7 @@ func serveInstallScript(w http.ResponseWriter, r *http.Request) {
 // Close releases background backup workers and idle source connections after
 // handlers and sync have drained.
 func (a *API) Close() {
+	a.sshPool.Close()
 	if a.remoteBackup != nil {
 		a.remoteBackup.Stop()
 	}
